@@ -54,9 +54,10 @@ class RadarDepthConfig:
     shrink_k: float = 2.0              # offset shrinkage: n / (n + k)
     max_rel_change: float = 0.5        # cap on per-segment depth change (must be < 1)
     max_depth: float = 200.0
-    eval_max_depth: float = 80.0
     main_method: str = "radar_segment"
-    bins: tuple = (0, 10, 20, 40, 80)
+    eval_max_depth: float = 70.0       # nuScenes LiDAR rated range ~70 m
+    bins: tuple = (0, 10, 20, 40, 70)
+
 
 
 def weighted_median(x, w):
@@ -98,10 +99,14 @@ def fit_radar_scale(anchors, b_init, cfg):
     return (a, b_init, "scale_only") if a > 0 else None
 
 
-def segment_corrected_depth(closeness, a, b, assoc, anchors, cfg):
-    """Global (a, b) plus per-segment inverse-depth offsets from radar anchors."""
-    with np.errstate(invalid="ignore"):
-        inv = (np.asarray(closeness, float) - b) / a
+def segment_corrected_depth(assoc, anchors, cfg):
+    """Global scale plus per-segment inverse-depth offsets from radar anchors.
+    Works for both depth kinds via assoc.depth_map / assoc._to_metric."""
+    d = assoc.depth_map(max_depth=np.inf)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv = np.where(np.isfinite(d) & (d > 0), 1.0 / d, np.nan)
+        inv_anchor = 1.0 / assoc._to_metric(anchors["c"], assoc.params, max_depth=np.inf)
+
     corrections = []
     for j in np.unique(anchors["col"]):
         lab = assoc.labels[j]
@@ -109,7 +114,7 @@ def segment_corrected_depth(closeness, a, b, assoc, anchors, cfg):
             continue
         m = anchors["col"] == j
         w = anchors["w"][m]
-        r = 1.0 / anchors["Z"][m] - (anchors["c"][m] - b) / a
+        r = 1.0 / anchors["Z"][m] - inv_anchor[m]
         n_eff = float(w.sum())
         rj = weighted_median(r, w) * n_eff / (n_eff + cfg.shrink_k)
 
@@ -135,25 +140,37 @@ def segment_corrected_depth(closeness, a, b, assoc, anchors, cfg):
 
 def estimate_depth_maps(assoc, ground, cfg, metric_depth=None, metric_valid=None):
     """Returns (maps: name -> HxW depth in metres, anchors, info). LiDAR-free."""
-    c, p = assoc.closeness, assoc.params
+    p, x = assoc.params, assoc.closeness           # x: closeness, or metres if assoc.metric
     anchors = radar_anchors(assoc, cfg)
-    maps, info = {}, {"n_anchors": int(len(anchors["Z"]))}
+    maps = {}
+    info = {"n_anchors": int(len(anchors["Z"])), "depth_kind": assoc.depth_kind}
+    g_val, Z_g = ground
 
-    c_g, Z_g = ground
-    if len(c_g) >= 20:
-        ga, gb = fit_affine_inverse(c_g, Z_g)
-        if ga > 0:
-            maps["ground_plane"] = closeness_to_metric(c, ga, gb, cfg.max_depth)
-            info["ground_plane"] = {"a": round(ga, 5), "b": round(gb, 5)}
+    if assoc.metric:
+        ok = np.isfinite(g_val) & (g_val > 0)
+        if ok.sum() >= 20:
+            s = float(np.median(Z_g[ok] / g_val[ok]))
+            maps["ground_plane"] = assoc.depth_map(replace(p, a=s), cfg.max_depth)
+            info["ground_plane"] = {"scale": round(s, 4)}
+        ok = anchors["c"] > 0
+        if ok.any():
+            s = weighted_median(anchors["Z"][ok] / anchors["c"][ok], anchors["w"][ok])
+            maps["radar_global"] = assoc.depth_map(replace(p, a=s), cfg.max_depth)
+            info["radar_global"] = {"scale": round(s, 4), "mode": "scale_only"}
+    else:
+        if len(g_val) >= 20:
+            ga, gb = fit_affine_inverse(g_val, Z_g)
+            if ga > 0:
+                maps["ground_plane"] = closeness_to_metric(x, ga, gb, cfg.max_depth)
+                info["ground_plane"] = {"a": round(ga, 5), "b": round(gb, 5)}
+        fit = fit_radar_scale(anchors, p.b, cfg)
+        if fit:
+            maps["radar_global"] = closeness_to_metric(x, fit[0], fit[1], cfg.max_depth)
+            info["radar_global"] = {"a": round(fit[0], 5), "b": round(fit[1], 5), "mode": fit[2]}
 
-    fit = fit_radar_scale(anchors, p.b, cfg)
-    if fit:
-        maps["radar_global"] = closeness_to_metric(c, fit[0], fit[1], cfg.max_depth)
-        info["radar_global"] = {"a": round(fit[0], 5), "b": round(fit[1], 5), "mode": fit[2]}
-
-    maps["radar_ground_opt"] = closeness_to_metric(c, p.a, p.b, cfg.max_depth)
+    maps["radar_ground_opt"] = assoc.depth_map(max_depth=cfg.max_depth)
     maps["radar_segment"], info["segment_corrections"] = segment_corrected_depth(
-        c, p.a, p.b, assoc, anchors, cfg)
+        assoc, anchors, cfg)
 
     if metric_depth is not None:
         md = np.where(metric_valid, metric_depth, np.inf)
@@ -167,13 +184,21 @@ def estimate_depth_maps(assoc, ground, cfg, metric_depth=None, metric_valid=None
     return maps, anchors, info
 
 
-def add_lidar_oracle(maps, closeness, u, v, z, cfg):
-    c = closeness[v, u]
-    ok = np.isfinite(c) & (z > 0)
-    if ok.sum() >= 10:
-        a, b = fit_affine_inverse(c[ok], z[ok])
+def add_lidar_oracle(maps, assoc, u, v, z, cfg):
+    """Best single global scale from the LiDAR itself (upper bound).
+    Closeness: affine fit in inverse depth. Metric: scale-only fit."""
+    xv = np.asarray(assoc.closeness, float)[v, u]
+    ok = np.isfinite(xv) & (z > 0)
+    if assoc.metric:
+        ok &= xv > 0
+        if ok.sum() >= 10:
+            s = float(np.median(z[ok] / xv[ok]))
+            maps["lidar_affine_oracle"] = assoc.depth_map(replace(assoc.params, a=s),
+                                                          cfg.max_depth)
+    elif ok.sum() >= 10:
+        a, b = fit_affine_inverse(xv[ok], z[ok])
         if a > 0:
-            maps["lidar_affine_oracle"] = closeness_to_metric(closeness, a, b, cfg.max_depth)
+            maps["lidar_affine_oracle"] = closeness_to_metric(assoc.closeness, a, b, cfg.max_depth)
 
 
 # --------------------------------------------------------------------------- #
@@ -185,15 +210,51 @@ def _summary(p, g):
     ratio = np.maximum(p / g, g / p)
     return {"n": int(len(g)),
             "abs_rel": round(float(np.mean(np.abs(p - g) / g)), 4),
+            "sq_rel": round(float(np.mean((p - g) ** 2 / g)), 4),
             "rmse_m": round(float(np.sqrt(np.mean((p - g) ** 2))), 3),
+            "rmse_log": round(float(np.sqrt(np.mean((np.log(p) - np.log(g)) ** 2))), 4),
             "delta_1_25": round(float(np.mean(ratio < 1.25)), 4),
+            "delta_1_25_2": round(float(np.mean(ratio < 1.25 ** 2)), 4),
+            "delta_1_25_3": round(float(np.mean(ratio < 1.25 ** 3)), 4),
             "median_scale_gt_over_pred": round(float(np.median(g / p)), 4)}
 
 
 def _sums(p, g):
-    ratio = np.maximum(p / g, g / p) if len(g) else np.zeros(0)
-    return {"n": int(len(g)), "abs_rel": float(np.sum(np.abs(p - g) / g)) if len(g) else 0.0,
-            "sq": float(np.sum((p - g) ** 2)), "delta": int(np.sum(ratio < 1.25))}
+    if len(g) == 0:
+        return {"n": 0, "abs_rel": 0.0, "sq_rel": 0.0, "sq": 0.0, "sq_log": 0.0,
+                "d1": 0, "d2": 0, "d3": 0}
+    ratio = np.maximum(p / g, g / p)
+    return {"n": int(len(g)),
+            "abs_rel": float(np.sum(np.abs(p - g) / g)),
+            "sq_rel": float(np.sum((p - g) ** 2 / g)),
+            "sq": float(np.sum((p - g) ** 2)),
+            "sq_log": float(np.sum((np.log(p) - np.log(g)) ** 2)),
+            "d1": int(np.sum(ratio < 1.25)),
+            "d2": int(np.sum(ratio < 1.25 ** 2)),
+            "d3": int(np.sum(ratio < 1.25 ** 3))}
+
+
+def pool_depth_sums(sums):
+    nested = {}
+    for key, val in sums.items():
+        m, part, f = key.split("|")
+        nested.setdefault(m, {}).setdefault(part, {})[f] = val
+    out = {}
+    for m, parts in nested.items():
+        out[m] = {}
+        for part, s in parts.items():
+            n = s.get("n", 0)
+            out[m][part] = None if not n else {
+                "n": n,
+                "abs_rel": round(s["abs_rel"] / n, 4),
+                "sq_rel": round(s["sq_rel"] / n, 4),
+                "rmse_m": round(float(np.sqrt(s["sq"] / n)), 3),
+                "rmse_log": round(float(np.sqrt(s["sq_log"] / n)), 4),
+                "delta_1_25": round(s["d1"] / n, 4),
+                "delta_1_25_2": round(s["d2"] / n, 4),
+                "delta_1_25_3": round(s["d3"] / n, 4)}
+    return out
+
 
 
 def compare_with_lidar(maps, u, v, z, seg_map, results, corrected_ids, cfg):
@@ -259,23 +320,6 @@ def anchors_vs_lidar(assoc, anchors, u, v, z, half_width=4, min_points=2,
                    median_abs_error_m=round(float(np.median(np.abs(err))), 2),
                    median_rel_error=round(float(np.median(np.abs(err) / lid)), 3),
                    points=rows)
-    return out
-
-
-def pool_depth_sums(sums):
-    nested = {}
-    for key, val in sums.items():
-        m, part, f = key.split("|")
-        nested.setdefault(m, {}).setdefault(part, {})[f] = val
-    out = {}
-    for m, parts in nested.items():
-        out[m] = {}
-        for part, s in parts.items():
-            n = s.get("n", 0)
-            out[m][part] = None if not n else {
-                "n": n, "abs_rel": round(s["abs_rel"] / n, 4),
-                "rmse_m": round(float(np.sqrt(s["sq"] / n)), 3),
-                "delta_1_25": round(s["delta"] / n, 4)}
     return out
 
 

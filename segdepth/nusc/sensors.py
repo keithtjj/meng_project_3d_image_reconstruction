@@ -28,7 +28,7 @@ from nuscenes.utils.geometry_utils import transform_matrix
 from pyquaternion import Quaternion
 
 RADARS_FOR_CAMERA = {
-    "CAM_FRONT": ["RADAR_FRONT", "RADAR_FRONT_LEFT", "RADAR_FRONT_RIGHT"],
+    "CAM_FRONT": ["RADAR_FRONT"],
     "CAM_FRONT_LEFT": ["RADAR_FRONT_LEFT", "RADAR_FRONT"],
     "CAM_FRONT_RIGHT": ["RADAR_FRONT_RIGHT", "RADAR_FRONT"],
     "CAM_BACK": ["RADAR_BACK_LEFT", "RADAR_BACK_RIGHT"],

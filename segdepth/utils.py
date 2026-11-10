@@ -11,6 +11,7 @@ Functions:
                  Binary morphology implemented with max-pooling, avoiding an
                  OpenCV or SciPy dependency.
   * normalise    Min-max scale an array to [0, 1].
+  * min_filter   Local minimum over a square window (max-pooling based).
 """
 
 import numpy as np
@@ -60,3 +61,11 @@ def dilate_mask(mask: np.ndarray, pixels: int) -> np.ndarray:
 def normalise(x: np.ndarray) -> np.ndarray:
     lo, hi = float(x.min()), float(x.max())
     return (x - lo) / (hi - lo + 1e-8)
+
+def min_filter(grid: np.ndarray, pixels: int) -> np.ndarray:
+    """Minimum over a (2*pixels+1)^2 window. Border padding is ignored."""
+    if pixels <= 0:
+        return grid
+    t = torch.from_numpy(grid.astype(np.float32))[None, None]
+    k = 2 * pixels + 1
+    return (-F.max_pool2d(-t, kernel_size=k, stride=1, padding=pixels))[0, 0].numpy()

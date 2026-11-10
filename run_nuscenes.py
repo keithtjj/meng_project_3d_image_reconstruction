@@ -8,6 +8,8 @@ default), with optional LiDAR and radar processing.
 Per keyframe:
   * per-segment depth statistics and a labelled depth image
   * --lidar validate     compare depth estimates with projected LiDAR
+                         (projected with the nuScenes devkit; occluded points
+                         filtered unless --no-lidar-occlusion-filter)
   * --lidar init         also let LiDAR set the relative-depth scale used by
                          the radar association (comparisons are then not independent)
   * --radar heuristic    window / depth-consistent radar association
@@ -55,6 +57,7 @@ from segdepth.nusc.scenes import (CAMERAS, list_scenes, load_camera_frame,
 from segdepth.nusc.sensors import CameraModel, load_radar_points
 from segdepth.reporting import print_table, save_json, save_results
 from segdepth.visualisation import render_association, render_labeled_depth_image
+from segdepth.nusc.radar_consensus import ConsensusAssociator, ConsensusConfig
 
 
 # --------------------------------------------------------------------------- #
@@ -77,8 +80,8 @@ def parse_args():
     g.add_argument("--lidar", choices=("off", "validate", "init"), default="off",
                    help="validate: compare with LiDAR; init: also set the relative-depth "
                         "scale of the radar association from LiDAR (default: off)")
-    g.add_argument("--radar", choices=("off", "heuristic", "optimised"), default="off",
-                   help="radar association method (default: off)")
+    g.add_argument("--radar", choices=("off", "heuristic", "optimised", "consensus"),
+                   default="off", help="radar association method (default: off)")
     g.add_argument("--radar-sweeps", type=int, default=3,
                    help="sweeps accumulated per radar (default: %(default)s)")
     g.add_argument("--no-radar-filters", action="store_true",
@@ -117,13 +120,20 @@ def parse_args():
     g.add_argument("--cmap", default="turbo", help="(default: %(default)s)")
     g.add_argument("--label-min-pixels", type=int, default=500, help="(default: %(default)s)")
 
+    g.add_argument("--lidar-min-dist", type=float, default=1.0,
+                   help="discard LiDAR points nearer than this (m) (default: %(default)s)")
+    g.add_argument("--no-lidar-occlusion-filter", action="store_true",
+                   help="keep LiDAR points hidden behind nearer points in the camera view")
+
+
     args = p.parse_args()
     if args.list_scenes:
         return args
 
     relative, metric = model_ids(args)
-    if (args.eval_assoc or args.dense_depth or args.radar_arcs) and args.radar != "optimised":
-        p.error("--eval-assoc, --dense-depth and --radar-arcs require --radar optimised")
+    if (args.eval_assoc or args.dense_depth or args.radar_arcs) and args.radar not in ("optimised", "consensus"):
+        p.error("--eval-assoc, --dense-depth and --radar-arcs require "
+                "--radar optimised or --radar consensus")
     if args.metric_scale is not None and metric is None:
         p.error("--metric-scale requires --depth metric or --depth both")
     if args.metric_scale == "lidar" and args.lidar == "off":
@@ -134,7 +144,9 @@ def parse_args():
         p.error("--assoc-depth relative requires --depth relative or --depth both")
     args.assoc_depth = args.assoc_depth or ("relative" if relative else "metric")
 
-    args.assoc_cfg, args.depth_cfg = AssocConfig(), RadarDepthConfig()
+    args.assoc_cfg = ConsensusConfig() if args.radar == "consensus" else AssocConfig()
+    args.depth_cfg = RadarDepthConfig()
+
     try:
         apply_overrides(args.set, {"assoc": args.assoc_cfg, "depth": args.depth_cfg})
     except ValueError as e:
@@ -175,16 +187,26 @@ class Totals:
 # --------------------------------------------------------------------------- #
 # Steps
 # --------------------------------------------------------------------------- #
-def run_lidar(f):
+def run_lidar(args, f):
     pred = f.pred
-    u, v, z = project_lidar(nusc, f.sample_token, f.cam_token)
+    h, w = pred["seg_map"].shape
+    if (w, h) != tuple(f.image.size):
+        raise RuntimeError(f"Prediction size {w}x{h} does not match image {f.image.size}; "
+                           f"depth maps must be at full resolution for LiDAR sampling")
+    u, v, z, info = project_lidar(
+        nusc, f.sample_token, f.cam_token, min_dist=args.lidar_min_dist,
+        occlusion_filter=not args.no_lidar_occlusion_filter, return_info=True)
+    f.meta["lidar_projection"] = info
     f.lidar_uvz = (u, v, z)
+    print(f"LiDAR: {info['points_kept']} of {info['points_projected']} projected points kept "
+          f"({info['occluded_removed']} removed as occluded)")
     lv = add_lidar_stats(f.results, pred["seg_map"], pred["closeness"], u, v, z,
                          metric_depth=pred["metric_depth"], metric_valid=pred["metric_valid"])
     f.meta["lidar_validation"] = lv
     f.lidar_fit = (lv["fit_a"], lv["fit_b"])
     if lv.get("metric_vs_lidar"):
         f.lidar_scale = lv["metric_vs_lidar"]["median_scale_gt_over_pred"]
+
 
 
 def get_metric_scale(args, f):
@@ -197,26 +219,26 @@ def get_metric_scale(args, f):
 
 
 def choose_assoc_depth(args, f):
-    """Returns (closeness map, initial (a, b) or None, description, whether LiDAR was used)."""
+    """Returns (depth input, initial (a, b) or None, description, LiDAR used, depth kind).
+    Metric: the metric map in metres, initial (scale, 0). Relative: closeness."""
     pred = f.pred
     uses_lidar_scale = args.metric_scale == "lidar"
     if args.assoc_depth == "metric":
-        c = np.where(pred["metric_valid"], pred["metric_closeness"], np.nan)
-        a, b = pred["metric_affine"]
+        d = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(np.float32)
         s = get_metric_scale(args, f)
         if s is None:
-            return c, (a, b), "metric model", False
-        return c, (a * s, b), f"metric model x{s:.3f}", uses_lidar_scale
+            return d, (1.0, 0.0), "metric model (metres)", False, "metric"
+        return d, (float(s), 0.0), f"metric model (metres) x{s:.3f}", uses_lidar_scale, "metric"
 
     c = pred["closeness"]
     if args.lidar == "init" and f.lidar_fit:
-        return c, f.lidar_fit, "relative, scale from LiDAR", True
+        return c, f.lidar_fit, "relative, scale from LiDAR", True, "closeness"
     if pred["metric_depth"] is not None:
         s = get_metric_scale(args, f) or 1.0
         fit = fit_relative_to_metric(c, pred["metric_depth"] * s, pred["metric_valid"])
         if fit and fit[0] > 0:
-            return c, fit, "relative, scale from metric model", uses_lidar_scale
-    return c, None, "relative, scale from ground plane", False
+            return c, fit, "relative, scale from metric model", uses_lidar_scale, "closeness"
+    return c, None, "relative, scale from ground plane", False, "closeness"
 
 
 def run_radar_heuristic(args, f, pts):
@@ -236,23 +258,39 @@ def run_radar_heuristic(args, f, pts):
     print(f"Radar ({rep['method']}, depth: {source}): {rep['radar_points_assigned']}/"
           f"{rep['radar_points_in_image']} points assigned to {rep['segments_with_radar']} segments")
 
-
 def run_radar_optimised(args, f, pts, totals):
-    seg_map = f.pred["seg_map"]
-    c_assoc, init, source, uses_lidar = choose_assoc_depth(args, f)
-    c_g, Z_g = ground_plane_anchors(seg_map, c_assoc, f.results, f.cam.K, f.cam.T_ego_from_cam)
-    ok = np.isfinite(c_g)
-    c_g, Z_g = c_g[ok], Z_g[ok]
-    if init is None and len(c_g) >= 20:
-        init = fit_affine_inverse(c_g, Z_g)
-    if init is None or len(pts) == 0:
-        print("Radar association skipped: no depth-scale initialisation or no radar points")
+    pred, seg_map = f.pred, f.pred["seg_map"]
+    x_assoc, init, source, uses_lidar, kind = choose_assoc_depth(args, f)
+
+    if args.radar == "consensus":
+        if kind == "metric":
+            # Consensus profiles an affine line in closeness; give it metric closeness
+            x_assoc = np.where(pred["metric_valid"], pred["metric_closeness"], np.nan)
+            kind = "closeness"
+        source = f"profiled from radar consensus ({args.assoc_depth} model)"
+        uses_lidar = False
+
+    g_val, Z_g = ground_plane_anchors(seg_map, x_assoc, f.results, f.cam.K, f.cam.T_ego_from_cam)
+    ok = np.isfinite(g_val)
+    if kind == "metric":
+        ok &= g_val > 0
+    g_val, Z_g = g_val[ok], Z_g[ok]
+    if init is None and kind == "closeness" and len(g_val) >= 20:
+        init = fit_affine_inverse(g_val, Z_g)
+    if len(pts) == 0:
+        print("Radar association skipped: no radar points")
         return
 
     cfg = args.assoc_cfg
-    assoc = RadarSegmentAssociator(pts, f.cam, seg_map, c_assoc, f.results,
-                                   Params(init[0], init[1], cfg.sigma_inv_init),
-                                   cfg, ground=(c_g, Z_g))
+    if args.radar == "consensus":
+        assoc = ConsensusAssociator(pts, f.cam, seg_map, x_assoc, f.results, cfg)
+    else:
+        if init is None:
+            print("Radar association skipped: no depth-scale initialisation")
+            return
+        assoc = RadarSegmentAssociator(pts, f.cam, seg_map, x_assoc, f.results,
+                                       Params(init[0], init[1], cfg.sigma_inv_init),
+                                       cfg, ground=(g_val, Z_g), depth_kind=kind)
     print(f"Optimising radar association (depth: {source})...")
     try:
         summary = assoc.optimise()
@@ -264,8 +302,7 @@ def run_radar_optimised(args, f, pts, totals):
     assoc.annotate_results()
 
     save_json(assoc.point_table(), f.out_dir / f"{f.stem}_radar_points.json")
-    if hasattr(assoc, "pair_table"):
-        save_json(assoc.pair_table(), f.out_dir / f"{f.stem}_radar_pairs.json")
+    save_json(assoc.pair_table(), f.out_dir / f"{f.stem}_radar_pairs.json")
     render_association(f.image, assoc, f.out_dir / f"{f.stem}_radar_assoc.png",
                        show_arcs=args.radar_arcs)
     boxes = None if args.no_bev_gt else annotation_footprints(
@@ -283,7 +320,7 @@ def run_radar_optimised(args, f, pts, totals):
               f"(median depth ratio {diag['median_depth_ratio']})")
 
     if args.dense_depth:
-        run_dense_depth(args, f, assoc, (c_g, Z_g), uses_lidar, totals)
+        run_dense_depth(args, f, assoc, (g_val, Z_g), uses_lidar, totals)
 
 
 def run_dense_depth(args, f, assoc, ground, uses_lidar, totals):
@@ -304,7 +341,7 @@ def run_dense_depth(args, f, assoc, ground, uses_lidar, totals):
         print("WARNING: LiDAR set the association's depth scale; "
               "the comparison below is not independent.")
     u, v, z = f.lidar_uvz
-    add_lidar_oracle(maps, assoc.closeness, u, v, z, rc)
+    add_lidar_oracle(maps, assoc, u, v, z, rc)
     corrected = {c["segment_id"] for c in info["segment_corrections"]}
     rep = compare_with_lidar(maps, u, v, z, pred["seg_map"], f.results, corrected, rc)
     totals.depth_sums.update(rep.pop("sums"))
@@ -411,7 +448,7 @@ def main():
             metric_depth=f.pred["metric_depth"], metric_valid=f.pred["metric_valid"])
 
         if args.lidar != "off":
-            run_lidar(f)
+            run_lidar(args, f)
         if args.radar != "off" and f.results:
             pts = load_radar_points(nusc, f.sample_token, cam_token, nsweeps=args.radar_sweeps,
                                     use_default_filters=not args.no_radar_filters)

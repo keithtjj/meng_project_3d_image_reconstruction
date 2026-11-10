@@ -75,18 +75,26 @@ def fit_relative_to_metric(closeness, metric_depth, valid, n=20000,
     return fit_affine_inverse(closeness[ys, xs], metric_depth[ys, xs])
 
 
-def depth_error_stats(pred, gt, min_points=10):
+def depth_error_stats(pred, gt, min_points=10, max_depth=None):
+    """Standard monocular depth metrics on matched arrays (metres)."""
     pred, gt = np.asarray(pred, dtype=float), np.asarray(gt, dtype=float)
     ok = np.isfinite(pred) & np.isfinite(gt) & (pred > 0) & (gt > 0)
+    if max_depth is not None:
+        ok &= gt <= max_depth
     p, g = pred[ok], gt[ok]
     if len(g) < min_points:
         return None
+    ratio = np.maximum(p / g, g / p)
     s = float(np.median(g / p))
     return {
         "n": int(len(g)),
         "abs_rel": round(float(np.mean(np.abs(p - g) / g)), 4),
+        "sq_rel": round(float(np.mean((p - g) ** 2 / g)), 4),
         "rmse_m": round(float(np.sqrt(np.mean((p - g) ** 2))), 3),
-        "delta_1.25": round(float(np.mean(np.maximum(p / g, g / p) < 1.25)), 4),
+        "rmse_log": round(float(np.sqrt(np.mean((np.log(p) - np.log(g)) ** 2))), 4),
+        "delta_1.25": round(float(np.mean(ratio < 1.25)), 4),
+        "delta_1.25^2": round(float(np.mean(ratio < 1.25 ** 2)), 4),
+        "delta_1.25^3": round(float(np.mean(ratio < 1.25 ** 3)), 4),
         "median_scale_gt_over_pred": round(s, 4),
         "abs_rel_after_scaling": round(float(np.mean(np.abs(s * p - g) / g)), 4),
     }

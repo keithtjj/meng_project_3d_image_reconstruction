@@ -149,8 +149,7 @@ def render_bev(assoc, out_path: Path, gt=None, max_range=60.0, lateral=None,
     cam, geo, extra, pts, A = assoc.cam, assoc.geo, assoc.extra, assoc.pts, assoc.A
     lateral = lateral or 0.6 * max_range
     xlim, ylim = (-lateral, lateral), (-5.0, max_range)
-    metric = closeness_to_metric(assoc.closeness, assoc.params.a, assoc.params.b,
-                                 assoc.cfg.max_range)
+    metric = assoc.depth_map()
 
     def in_view(X, Y):
         return bool(np.any((X >= xlim[0]) & (X <= xlim[1]) &

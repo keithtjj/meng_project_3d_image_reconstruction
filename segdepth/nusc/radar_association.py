@@ -6,28 +6,30 @@ Depth-based radar-to-segment association by energy minimisation.
     E(A, theta) = sum_i U_i + sum_j C_j + sum_(i,k) phi_ik + R(theta)
 
 U_i     Negative log marginal likelihood that radar point i came from segment j,
-        from agreement between the radar range and the depth map. Unknown
+        from agreement between the radar range and the map depth. Unknown
         elevation is integrated out by sampling the beam arc in 3D in the radar
-        frame and projecting through the true radar->camera transform (mounting
-        offset, timing and Doppler range correction respected).
+        frame and projecting through the true radar->camera transform.
         Null hypotheses: clutter and occluded.
-C_j     Optional extent consistency: points on one 'thing' must lie within a
-        plausible object length of each other.
-phi_ik  Optional ordinal consistency: for nearby pairs of points on different
-        segments, the radar's near/far order should match the depth map's order.
-        Scale-free: independent of the depth scale (a, b).
-R       Priors: ground-plane depth consistency and small per-radar yaw.
+C_j     Optional extent consistency for 'thing' segments.
+phi_ik  Optional ordinal consistency between nearby points on different
+        segments (scale-free; uses a 'nearness' value, higher = nearer).
+R       Priors: ground-plane consistency and small per-radar yaw.
+
+Depth input (depth_kind):
+  "closeness"  normalised inverse depth, c ≈ a / Z + b. Map depth = a / (c - b).
+               Refined parameters: a (scale) and b (shift).
+  "metric"     metric depth D in metres. Map depth = a * D, with a a
+               multiplicative scale; b is unused (0). Invalid pixels are NaN
+               and treated as unknown depth.
 
 Boundary robustness (AssocConfig.profile_depth): per-column segment depth and
-grown masks. Depth input may contain NaN (e.g. saturated metric depth), treated
-as unknown depth.
+grown masks, applied to whichever depth input is used.
 
 RCS and velocity are not used for assignment; they are only reported.
 
-Optimisation: ICM over assignments, then closed-form proposals and an adaptive
-pattern search over log(a), b and per-radar yaw. Every accepted step lowers E.
-Stops when no point moves, no parameter change is accepted and all step sizes
-have shrunk below their minimums.
+Optimisation: ICM over assignments, then a closed-form scale proposal and an
+adaptive pattern search over log(a), b (closeness only) and per-radar yaw.
+Every accepted step lowers E.
 
 Contents:
   * build_assoc_maps         Per-column segment depth and grown masks.
@@ -45,6 +47,7 @@ from ..depth_scale import closeness_to_metric, fit_affine_inverse
 from ..utils import dilate_mask, erode_mask
 
 GROWABLE = set(EXTENT) | {"pole", "traffic sign", "traffic light"}
+DEPTH_KINDS = ("closeness", "metric")
 
 
 def _finite_or_none(x, nd=2):
@@ -52,21 +55,29 @@ def _finite_or_none(x, nd=2):
     return round(x, nd) if np.isfinite(x) else None
 
 
+def weighted_median(x, w):
+    x, w = np.asarray(x, float), np.asarray(w, float)
+    o = np.argsort(x)
+    cw = np.cumsum(w[o])
+    return float(x[o][np.searchsorted(cw, 0.5 * cw[-1])])
+
+
 # --------------------------------------------------------------------------- #
 # Association maps
 # --------------------------------------------------------------------------- #
-def build_assoc_maps(seg_map, closeness, cand_ids, near_first, grow_ids,
+def build_assoc_maps(seg_map, values, cand_ids, near_first, grow_ids,
                      dilate_px=6, erode_px=3, min_core=20):
     """
-    Returns (seg_map_assoc, closeness_assoc):
-      * closeness inside every candidate segment replaced by the per-column
-        median of its eroded core (removes boundary bleeding);
+    Returns (seg_map_assoc, values_assoc). `values` may be closeness or metric
+    depth; NaN entries are ignored.
+      * values inside every candidate segment replaced by the per-column median
+        of its eroded core (removes boundary bleeding);
       * segments in `grow_ids` grown by `dilate_px` into non-candidate pixels
-        (road, sky, unlabelled), taking the segment's column depth.
+        (road, sky, unlabelled), taking the segment's column value.
     `near_first` orders segments so nearer ones claim contested pixels first.
     """
     seg_out = seg_map.copy()
-    c_out = closeness.astype(np.float32).copy()
+    v_out = values.astype(np.float32).copy()
     free = ~np.isin(seg_map, cand_ids)
     W = seg_map.shape[1]
     grow_ids = {int(g) for g in grow_ids}
@@ -79,14 +90,14 @@ def build_assoc_maps(seg_map, closeness, cand_ids, near_first, grow_ids,
         if core.sum() < min_core:
             core = mask
         ys, xs = np.nonzero(core)
-        fin = np.isfinite(closeness[ys, xs])
+        fin = np.isfinite(values[ys, xs])
         ys, xs = ys[fin], xs[fin]
         if len(xs) == 0:
             continue
 
         order = np.argsort(xs, kind="stable")
         xs_s = xs[order]
-        vals = closeness[ys[order], xs_s]
+        vals = values[ys[order], xs_s]
         cols, start = np.unique(xs_s, return_index=True)
         med = np.array([np.median(g) for g in np.split(vals, start[1:])])
         profile = np.interp(np.arange(W), cols, med)
@@ -101,9 +112,9 @@ def build_assoc_maps(seg_map, closeness, cand_ids, near_first, grow_ids,
             free &= ~grow
             region |= grow
         rr, cc = np.nonzero(region)
-        c_out[rr, cc] = profile[cc]
+        v_out[rr, cc] = profile[cc]
 
-    return seg_out, c_out
+    return seg_out, v_out
 
 
 # --------------------------------------------------------------------------- #
@@ -111,8 +122,8 @@ def build_assoc_maps(seg_map, closeness, cand_ids, near_first, grow_ids,
 # --------------------------------------------------------------------------- #
 @dataclass
 class Params:
-    a: float                                   # closeness ≈ a / Z + b
-    b: float
+    a: float              # closeness: c ≈ a / Z + b;  metric: map depth = a * D
+    b: float              # closeness shift; unused (0) in metric mode
     sigma_inv: float
     yaw: dict = field(default_factory=dict)    # radar channel -> yaw correction (rad)
 
@@ -121,12 +132,18 @@ class Params:
 # Associator
 # --------------------------------------------------------------------------- #
 class RadarSegmentAssociator:
-    def __init__(self, pts, cam, seg_map, closeness, results, params,
-                 cfg=None, ground=None):
+    def __init__(self, pts, cam, seg_map, depth_input, results, params,
+                 cfg=None, ground=None, depth_kind="closeness"):
+        if depth_kind not in DEPTH_KINDS:
+            raise ValueError(f"depth_kind must be one of {DEPTH_KINDS}")
+        self.depth_kind = depth_kind
+        self.metric = depth_kind == "metric"
         self.cfg = cfg or AssocConfig()
         self.pts, self.cam = pts, cam
-        self.seg_map, self.closeness = seg_map, closeness
-        self.results, self.params = results, params
+        self.seg_map = seg_map
+        self.closeness = depth_input          # name kept for compatibility; metres if metric
+        self.results = results
+        self.params = replace(params, b=0.0) if self.metric else params
         self.ground = ground if ground is not None else (np.zeros(0), np.zeros(0))
         self.rng = np.random.default_rng(self.cfg.seed)
 
@@ -146,10 +163,10 @@ class RadarSegmentAssociator:
             grow_ids = [r["segment_id"] for r in cand_results
                         if r["label"].lower() in GROWABLE]
             self.seg_map_assoc, self.closeness_assoc = build_assoc_maps(
-                seg_map, closeness, self.ids[self.candidate], near_first, grow_ids,
+                seg_map, depth_input, self.ids[self.candidate], near_first, grow_ids,
                 dilate_px=self.cfg.mask_dilate_px, erode_px=self.cfg.profile_erode_px)
         else:
-            self.seg_map_assoc, self.closeness_assoc = seg_map, closeness
+            self.seg_map_assoc, self.closeness_assoc = seg_map, depth_input
 
         sm = self.seg_map_assoc
         lut = np.full(max(int(sm.max()), int(self.ids.max(initial=0))) + 1, -1)
@@ -159,6 +176,29 @@ class RadarSegmentAssociator:
         self.center = (self.cfg.n_elev // 2) * self.cfg.n_az + self.cfg.n_az // 2
         self._geo_cache = {}
         self._reset_pairs(len(pts))
+
+    # ---------------- depth conversion ---------------- #
+    def _to_metric(self, x, params, max_depth=None):
+        """Map value(s) -> metres; inf where undefined or beyond max_depth."""
+        md = self.cfg.max_range if max_depth is None else max_depth
+        if self.metric:
+            x = np.asarray(x, dtype=float)
+            with np.errstate(invalid="ignore", over="ignore"):
+                d = params.a * x
+                return np.where(np.isfinite(d) & (d > 0) & (d < md), d, np.inf)
+        return closeness_to_metric(x, params.a, params.b, md)
+
+    def _nearness(self, x):
+        """Monotone value, higher = nearer, for the ordinal term."""
+        if self.metric:
+            x = np.asarray(x, dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(np.isfinite(x) & (x > 0), 1.0 / x, np.nan)
+        return x
+
+    def depth_map(self, params=None, max_depth=None):
+        """Whole-image metric depth (m) from the raw depth input and parameters."""
+        return self._to_metric(self.closeness, params or self.params, max_depth)
 
     # ---------------- geometry (depends only on yaw) ---------------- #
     def _geometry(self, yaw):
@@ -218,8 +258,8 @@ class RadarSegmentAssociator:
         cfg = self.cfg
         u, v, Z, valid, prior = geo["u"], geo["v"], geo["Z"], geo["valid"], geo["prior"]
         col = np.where(valid, self.col_map[v, u], -1)
-        c = self.closeness_assoc[v, u]
-        D = closeness_to_metric(c, params.a, params.b, cfg.max_range)
+        c = self.closeness_assoc[v, u]                 # closeness or metres
+        D = self._to_metric(c, params)
 
         sZ = np.sqrt(cfg.sigma_range ** 2 + (Z ** 2 * params.sigma_inv) ** 2)
         with np.errstate(invalid="ignore", over="ignore"):
@@ -231,20 +271,22 @@ class RadarSegmentAssociator:
         visible = valid & ~occluded
         lik = np.where(visible, prior * p_d, 0.0)
 
+        near = self._nearness(c)
+        nfin = np.isfinite(near)
+        n0 = np.where(nfin, near, 0.0)
+
         N = len(self.pts)
         L = np.zeros((N, self.M + 2))
         best = np.zeros((N, self.M + 2), dtype=int)
-        chyp = np.full((N, self.M + 2), np.nan)       # scale-free segment closeness per point
-        cfin = np.isfinite(c)
-        c0 = np.where(cfin, c, 0.0)
+        chyp = np.full((N, self.M + 2), np.nan)       # scale-free segment nearness per point
         for j in self.cand_idx:
             lj = np.where(col == j, lik, 0.0)
             L[:, j] = lj.sum(1)
             best[:, j] = lj.argmax(1)
-            on = (col == j) & cfin
+            on = (col == j) & nfin
             wsum = np.where(on, prior, 0.0).sum(1)
-            csum = np.where(on, prior * c0, 0.0).sum(1)
-            chyp[:, j] = np.where(wsum > 0, csum / np.maximum(wsum, 1e-12), np.nan)
+            nsum = np.where(on, prior * n0, 0.0).sum(1)
+            chyp[:, j] = np.where(wsum > 0, nsum / np.maximum(wsum, 1e-12), np.nan)
         L[:, self.CLUTTER] = cfg.rho_clutter / cfg.max_range
         occ_mass = np.where(occluded, prior, 0.0)
         L[:, self.OCCLUDED] = cfg.rho_occluded * occ_mass.sum(1) / cfg.max_range
@@ -261,10 +303,9 @@ class RadarSegmentAssociator:
         self.pair_w = self.pair_exp = np.zeros(0)
 
     def _build_pairs(self, geo):
-        """Pairs (i nearer than k) of points in nearby columns whose radar depths
-        clearly differ. Weights decay with column distance and are normalised so
-        no point's total pair weight exceeds 1. pair_exp holds the closeness
-        separation the radar predicts under the initial scale (fixed per run)."""
+        """Pairs (i nearer than k) in nearby columns with clearly different radar
+        depths. pair_exp is the nearness gap the radar predicts under the initial
+        scale; in both modes nearness ≈ a / Z, so it is a0 * (1/Z_i - 1/Z_k)."""
         cfg, N = self.cfg, len(self.pts)
         self._reset_pairs(N)
         if not cfg.use_ordinal or N < 2:
@@ -299,8 +340,6 @@ class RadarSegmentAssociator:
                       sgn[st[n]:st[n + 1]], ee[st[n]:st[n + 1]]) for n in range(N)]
 
     def _phi(self, d, exp=None):
-        """Log-likelihood-ratio cost of a closeness difference d (nearer minus
-        farther); negative when the image agrees with the radar."""
         cfg = self.cfg
         if cfg.ordinal_adaptive and exp is not None:
             x, tau = d / exp, cfg.ordinal_tau_rel
@@ -364,11 +403,17 @@ class RadarSegmentAssociator:
         return float(np.sum(excess ** 2) / (2 * self.cfg.sigma_extent ** 2))
 
     def _prior(self, params):
-        cfg, (c_g, Z_g) = self.cfg, self.ground
+        cfg, (g_val, Z_g) = self.cfg, self.ground
         e = 0.0
-        if len(c_g):
-            w = cfg.ground_weight / len(c_g)
-            e += w * np.sum((c_g - params.a / Z_g - params.b) ** 2) / (2 * cfg.sigma_closeness ** 2)
+        if len(g_val):
+            w = cfg.ground_weight / len(g_val)
+            if self.metric:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r = np.log(params.a * g_val / Z_g)
+                r = r[np.isfinite(r)]
+                e += w * np.sum(r ** 2) / (2 * cfg.sigma_ground_log ** 2)
+            else:
+                e += w * np.sum((g_val - params.a / Z_g - params.b) ** 2) / (2 * cfg.sigma_closeness ** 2)
         e += sum(y ** 2 for y in params.yaw.values()) / (2 * np.deg2rad(cfg.sigma_yaw_deg) ** 2)
         return float(e)
 
@@ -435,6 +480,10 @@ class RadarSegmentAssociator:
         return sel, extra["best"][sel, A[sel]]
 
     def _depth_proposal(self, A, extra, params):
+        return (self._metric_scale_proposal if self.metric
+                else self._affine_proposal)(A, extra, params)
+
+    def _affine_proposal(self, A, extra, params):
         sel, s = self._anchors(A, extra)
         c_g, Z_g = self.ground
         c = np.concatenate([extra["c"][sel, s], c_g])
@@ -447,6 +496,21 @@ class RadarSegmentAssociator:
             return None
         a, b = fit_affine_inverse(c, Z, w)
         return replace(params, a=a, b=b) if a > 0 else None
+
+    def _metric_scale_proposal(self, A, extra, params):
+        """Scale = weighted median of log(Z / D) over radar anchors and road anchors."""
+        sel, s = self._anchors(A, extra)
+        d_g, Z_g = self.ground
+        D = np.concatenate([extra["c"][sel, s], d_g])          # raw metric depth
+        Z = np.concatenate([extra["Z"][sel, s], Z_g])
+        w = np.concatenate([np.ones(len(sel)),
+                            np.full(len(d_g), self.cfg.ground_weight / max(len(d_g), 1))])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lr = np.log(Z / D)
+        ok = np.isfinite(lr) & (D > 0)
+        if ok.sum() < 3:
+            return None
+        return replace(params, a=float(np.exp(weighted_median(lr[ok], w[ok]))))
 
     def _sigma_proposal(self, A, extra, params):
         sel, s = self._anchors(A, extra)
@@ -482,10 +546,11 @@ class RadarSegmentAssociator:
             raise ValueError("Need at least one radar point and one candidate segment.")
 
         geo = self._geometry(params.yaw)
-        self._build_pairs(geo)                       # pairs fixed from initial geometry
+        self._build_pairs(geo)
         U, extra = self._unary(params, geo)
         A = U.argmin(1)
         self.A_init = A.copy()
+        self.params_init = params
         self.ordinal_init = self.ordinal_stats(A, extra["chyp"])
         E, parts = self.energy(A, U, geo, params, extra)
         history = [dict(iter=0, energy=E, **parts)]
@@ -498,12 +563,14 @@ class RadarSegmentAssociator:
 
         steps, mins = {}, {}
         if cfg.fit_depth_scale:
-            steps.update(log_a=cfg.scale_step_init, b=cfg.shift_step_init)
-            mins.update(log_a=cfg.scale_step_min, b=cfg.scale_step_min)
+            steps["log_a"], mins["log_a"] = cfg.scale_step_init, cfg.scale_step_min
+            if not self.metric:
+                steps["b"], mins["b"] = cfg.shift_step_init, cfg.scale_step_min
         if cfg.fit_yaw:
             for ch in np.unique(self.pts.channel):
                 steps[f"yaw:{ch}"] = np.deg2rad(cfg.yaw_step_init_deg)
                 mins[f"yaw:{ch}"] = np.deg2rad(cfg.yaw_step_min_deg)
+        step_cap = {k: 4.0 * v for k, v in steps.items()}
 
         stop_reason = "max_iter"
         for it in range(1, cfg.max_iter + 1):
@@ -532,14 +599,18 @@ class RadarSegmentAssociator:
                 if best:
                     E, params, parts, geo, U, extra = best
                     accepted.append(key)
+                    steps[key] = min(steps[key] * 2.0, step_cap[key])
                 else:
                     steps[key] *= 0.5
 
             history.append(dict(iter=it, energy=E, **parts, icm_sweeps=sweeps,
-                                point_moves=moves, accepted=accepted, decrease=E_prev - E))
+                                point_moves=moves, accepted=accepted, decrease=E_prev - E,
+                                a=params.a, b=params.b))
             if verbose:
+                scale = (f"s={params.a:.3f}" if self.metric
+                         else f"a={params.a:.4f} b={params.b:.4f}")
                 print(f"  iter {it:2d}: E={E:9.2f} (-{E_prev - E:.3f})  moves {moves:3d} "
-                      f"in {sweeps} sweeps  ordinal {parts['ordinal']:.1f}  "
+                      f"in {sweeps} sweeps  {scale}  ordinal {parts['ordinal']:.1f}  "
                       f"accepted {accepted or '-'}")
 
             exhausted = all(steps[k] < mins[k] for k in steps)
@@ -554,7 +625,6 @@ class RadarSegmentAssociator:
         return self.summary()
 
     def _posteriors(self, A, U, geo, chyp):
-        """Conditional posterior of each point's assignment, others held fixed."""
         members = {j: set(np.nonzero(A == j)[0].tolist()) for j in range(self.M)}
         post, ent = np.zeros(len(A)), np.zeros(len(A))
         for i in range(len(A)):
@@ -578,16 +648,22 @@ class RadarSegmentAssociator:
         E, parts = self.energy(A, self.U, self.geo, p, self.extra)
         terms = ["depth"] + (["extent"] if self.cfg.use_extent else []) \
             + (["ordinal"] if self.cfg.use_ordinal and self.cfg.ordinal_weight > 0 else [])
+        p0 = getattr(self, "params_init", None)
+        if self.metric:
+            params = {"scale": round(p.a, 5), "scale_init": None if p0 is None else round(p0.a, 5)}
+        else:
+            params = {"a": round(p.a, 5), "b": round(p.b, 5)}
+        params.update(sigma_inv=round(p.sigma_inv, 5),
+                      yaw_deg={k: round(float(np.rad2deg(v)), 3) for k, v in p.yaw.items()})
         return {
             "objective": "+".join(terms),
+            "depth_kind": self.depth_kind,
             "energy": round(E, 3),
             "energy_per_point": round(E / len(A), 3),
             "energy_parts": {k: round(v, 3) for k, v in parts.items()},
             "iterations": len(self.history) - 1,
             "stop_reason": getattr(self, "stop_reason", None),
-            "params": {"a": round(p.a, 5), "b": round(p.b, 5),
-                       "sigma_inv": round(p.sigma_inv, 5),
-                       "yaw_deg": {k: round(float(np.rad2deg(v)), 3) for k, v in p.yaw.items()}},
+            "params": params,
             "n_points": int(len(A)),
             "n_assigned": int((A < self.M).sum()),
             "n_clutter": int((A == self.CLUTTER).sum()),
@@ -619,13 +695,34 @@ class RadarSegmentAssociator:
                            pixel_uv=[int(geo["u"][i, s]), int(geo["v"][i, s])],
                            camera_depth_m=_finite_or_none(geo["Z"][i, s]),
                            map_depth_m=_finite_or_none(extra["D"][i, s]),
-                           segment_closeness=_finite_or_none(extra["chyp"][i, j], 4),
+                           segment_nearness=_finite_or_none(extra["chyp"][i, j], 4),
                            elevation_deg=round(float(np.rad2deg(geo["phi"][s])), 2),
                            height_m=round(float(geo["h"][i, s]), 2))
             else:
                 row.update(assignment="clutter" if j == self.CLUTTER else "occluded",
                            segment_id=None, label=None)
             rows.append(row)
+        return rows
+
+    def pair_table(self):
+        sc, rows = self.center, []
+        chyp = self.extra["chyp"]
+        for i, k, w in zip(self.pair_i, self.pair_k, self.pair_w):
+            ai, ak = self.A[i], self.A[k]
+            active = ai < self.M and ak < self.M and ai != ak
+            d = chyp[i, ai] - chyp[k, ak] if active else np.nan
+            rows.append({
+                "near_point": int(i), "far_point": int(k),
+                "near_depth_m": round(float(self.geo["Z"][i, sc]), 2),
+                "far_depth_m": round(float(self.geo["Z"][k, sc]), 2),
+                "column_gap_px": int(abs(self.geo["u"][i, sc] - self.geo["u"][k, sc])),
+                "weight": round(float(w), 3),
+                "near_label": self.labels[ai] if ai < self.M else None,
+                "far_label": self.labels[ak] if ak < self.M else None,
+                "active": bool(active),
+                "nearness_diff": _finite_or_none(d, 4),
+                "agrees": None if not np.isfinite(d) else bool(d > 0),
+            })
         return rows
 
     def annotate_results(self, moving_thresh=0.5):
@@ -646,7 +743,6 @@ class RadarSegmentAssociator:
                     vel, *_ = np.linalg.lstsq(n, p.v_r[idx], rcond=None)
                     vel_xy = [round(float(x), 2) for x in vel]
                     speed = float(np.linalg.norm(vel))
-
             r.update(
                 radar_median_m=round(float(np.median(geo["Z"][idx, s])), 2),
                 radar_speed_mps=round(speed, 2),

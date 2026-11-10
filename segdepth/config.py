@@ -36,7 +36,7 @@ CITYSCAPES_STUFF = frozenset({
     "road", "sidewalk", "building", "wall", "fence", "pole",
     "traffic light", "traffic sign", "vegetation", "terrain", "sky",
 })
-RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain"})
+RADAR_IGNORE = frozenset({"sky"}) #, "road", "sidewalk", "terrain"})
 
 EXTENT = {  # approximate maximum length (m) of 'thing' classes
     "car": 5.5, "truck": 12.0, "bus": 14.0, "train": 30.0,
@@ -59,7 +59,7 @@ class AssocConfig:
     max_range: float = 250.0
     # Depth comparison
     sigma_range: float = 0.4           # radar range noise (m)
-    sigma_inv_init: float = 0.01       # inverse-depth error of the depth map (1/m)
+    sigma_inv_init: float = 0.004       # inverse-depth error of the depth map (1/m)
     sigma_inv_bounds: tuple = (0.005, 0.05)
     outlier_eps: float = 0.05
     occlusion_rel: float = 0.25        # occluded if map depth < radar depth by this fraction
@@ -77,6 +77,7 @@ class AssocConfig:
     rho_occluded: float = 0.3
     # Parameter priors
     sigma_closeness: float = 0.03
+    sigma_ground_log: float = 0.05     # ground prior in metric mode: std of log(s*D / Z_road)
     ground_weight: float = 50.0        # total weight of ground-plane anchors
     sigma_yaw_deg: float = 0.5
     yaw_steps_deg: tuple = (-0.5, -0.2, 0.2, 0.5)
