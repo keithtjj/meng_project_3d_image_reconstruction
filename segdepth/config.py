@@ -8,11 +8,12 @@ Contents:
     and the local model directory.
   * METRIC_SATURATION: fraction of a metric model's max_depth above which its
     output is treated as invalid (sky / beyond range).
+  * RADAR_MAX_RANGE, METRIC_MAX_DEPTH: sensor and model range limits.
   * Cityscapes "stuff" classes, used to fuse stuff regions during panoptic
     post-processing and to label segments as stuff or thing.
   * RADAR_IGNORE: classes that are never candidate segments for radar points.
   * EXTENT: approximate maximum length of 'thing' classes (used by evaluation).
-  * AssocConfig: settings for the cost-matrix radar association.
+  * AssocConfig: settings for the range-azimuth cost-matrix radar association.
 """
 
 from dataclasses import dataclass
@@ -25,10 +26,12 @@ DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Large-hf"            # relati
 METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
 DEFAULT_MODELS_DIR = "models"
 METRIC_SATURATION = 0.98
-# Sensor ranges
+
+# --------------------------------------------------------------------------- #
+# Sensor and model ranges
+# --------------------------------------------------------------------------- #
 RADAR_MAX_RANGE = 250.0   # m, Continental ARS 408-21 far-range limit (nuScenes paper: returns up to ~200 m)
 METRIC_MAX_DEPTH = 80.0   # m, Depth Anything V2 outdoor metric models (indoor models: 20 m)
-
 
 # --------------------------------------------------------------------------- #
 # Classes
@@ -46,36 +49,47 @@ EXTENT = {  # approximate maximum length (m) of 'thing' classes
 
 
 # --------------------------------------------------------------------------- #
-# Cost-matrix association settings
+# Range-azimuth cost-matrix association
 # --------------------------------------------------------------------------- #
 @dataclass
 class AssocConfig:
-    # Search window of a radar point in the image
-    beam_half_elev_deg: float = 10.0   # rows covered by the beam (check ARS 408 datasheet)
-    window_half_px: int = 10            # columns either side of the zero-elevation projection
-    min_range: float = 1.0
-    max_range: float = RADAR_MAX_RANGE        # radar radial range limit (m)
+    # Radar beam and candidate pixels
+    beam_half_elev_deg: float = 10.0   # vertical beam half-width; pixels outside it are infeasible
+    window_margin_px: int = 3          # extra pixels around the projected search window
+    pixel_stride: int = 3              # candidate pixels sampled every k rows and columns
+    min_range: float = 1.0             # minimum camera depth of a radar point (m)
+    # Range limits (points beyond them are removed before the cost matrix)
+    max_range: float = RADAR_MAX_RANGE
     metric_max_depth: float = METRIC_MAX_DEPTH
     depth_saturation: float = METRIC_SATURATION
-
-    # Candidate segments and segment depth
+    # Candidate segments
     exclude_classes: frozenset = RADAR_IGNORE
-    core_erosion_px: int = 2           # segment depth from eroded masks (avoids edge bleeding)
-    min_window_pixels: int = 5         # segment needs this many valid pixels in the window
-    # Cost: exp(|Z - s*D| / (tau_abs + tau_rel*Z)); defaults give exp(|Z - s*D|)
+    core_erosion_px: int = 2           # eroded segment interiors (avoids depth bleeding at edges)
+    min_window_pixels: int = 3         # sampled pixels a segment needs near a radar point
+    # Cost: exp(|dr| / tau_r + |daz| / tau_az) at the closest surface pixel
+    #   tau_r = tau_abs + tau_rel * range (m); unassigned cost exp(null_gate)
     tau_abs: float = 1.0
     tau_rel: float = 0.05
-    null_gate: float = 3.0             # unassigned cost = exp(null_gate)
+    tau_az_deg: float = 0.5
+    null_gate: float = 4.0
     mode: str = "many_to_one"          # many_to_one | one_to_one (Hungarian, needs SciPy)
-    # Metric depth scale factor
-    fit_scale: bool = True
-    scale_init: float = 0.7            # used as the fixed scale when fit_scale is false
-    scale_min: float = 0.3
+    # Stage 1: association scale (fixed by default)
+    fit_scale: bool = False            # true: optimise the scale jointly with the assignment
+    scale_init: float = 1.0            # association scale when fit_scale is false
+    scale_min: float = 0.3             # scale grid (joint fit, J(s) plot, registration)
     scale_max: float = 3.0
-    scale_grid: int = 241              # log-spaced grid points for the global search
-    max_iter: int = 20                 # alternation iterations after the grid search
+    scale_grid: int = 121
+    cost_curve: bool = True            # compute the J(s) diagnostic curve
+    # Stage 2: depth scale for the dense metric map
+    scale_method: str = "registration" # registration | median_ratio
+    scale_source: str = "consistent"   # median_ratio only: consistent | single | assigned
+    scale_gate_factor: float = 3.0     # range tolerance multiplied by this in stage 2
+    scale_min_points: int = 5
+    scale_min_margin: float = 0.0      # drop ambiguous points (margin in cost units)
+    scale_min_depth: float = 0.0       # radar range interval used for the scale (m)
+    scale_max_depth: float = 1000.0    # (depth_cutoff applies regardless)
+
     @property
     def depth_cutoff(self):
-        """Largest usable depth (m): radar camera depth and metric pixels above it are excluded."""
+        """Largest usable depth (m): radar points and metric pixels beyond it are excluded."""
         return self.metric_max_depth * self.depth_saturation
-

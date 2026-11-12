@@ -10,14 +10,16 @@ Ground truth per radar point (zero-elevation position, camera-time ego frame):
                      (segmentation miss or no equivalent Cityscapes class)
   GT_BACKGROUND      outside every box inflated by neg_margin
   GT_IGNORE          between pos_margin and neg_margin of a box (ambiguous)
-Only points whose search window lies in the image are scored.
+Only cost-matrix rows (in the image and within the range limits) are scored.
 
 Methods scored:
-  naive      segment under the zero-elevation projection pixel
-  unscaled   cost-matrix assignment at scale_init (raw metric depth)
-  optimised  cost-matrix assignment at the fitted scale
+  naive           segment under the zero-elevation projection pixel
+  cost_matrix     stage 1 assignment at the association scale
+  unscaled        assignment at scale_init (only when fit_scale is true)
+  at_depth_scale  re-assignment at the stage 2 depth scale (diagnostic)
 
-Functions: point_ground_truth, evaluate_assignment, summarise_counts
+Functions: point_ground_truth, evaluate_assignment, summarise_counts,
+           annotation_footprints
 """
 
 import numpy as np
@@ -91,12 +93,17 @@ def _in_footprint(xy, box, margin):
     return (np.abs(lx) <= l / 2 + margin) & (np.abs(ly) <= w / 2 + margin)
 
 
-def point_ground_truth(nusc, sample_token, cam_token, assoc, pos_margin=1.0,
-                       neg_margin=2.5, min_seg_frac=0.5, min_hull_frac=0.3):
-    """Returns (gt per point, object columns, box statistics)."""
+def _sensor_records(nusc, cam_token):
     cam_rec = nusc.get("sample_data", cam_token)
     c_cal = nusc.get("calibrated_sensor", cam_rec["calibrated_sensor_token"])
     c_ego = nusc.get("ego_pose", cam_rec["ego_pose_token"])
+    return c_cal, c_ego
+
+
+def point_ground_truth(nusc, sample_token, cam_token, assoc, pos_margin=1.0,
+                       neg_margin=2.5, min_seg_frac=0.5, min_hull_frac=0.3):
+    """Returns (gt per point, object columns, box statistics)."""
+    c_cal, c_ego = _sensor_records(nusc, cam_token)
     H, W = assoc.seg_map.shape
     xy = assoc.proj.xy_ego
     masks = {j: assoc.seg_map == assoc.ids[j] for j in range(assoc.n)}
@@ -167,8 +174,11 @@ def _counts(A, gt, valid, obj_cols):
 
 def evaluate_assignment(nusc, sample_token, cam_token, assoc, **kwargs):
     gt, obj_cols, stats = point_ground_truth(nusc, sample_token, cam_token, assoc, **kwargs)
-    methods = {"naive": assoc.naive_assignment(), "unscaled": assoc.A_unscaled,
-               "optimised": assoc.A}
+    methods = {"naive": assoc.naive_assignment(), "cost_matrix": assoc.A}
+    if assoc.cfg.fit_scale:
+        methods["unscaled"] = assoc.A_unscaled
+    if assoc.A_at_depth_scale is not None:
+        methods["at_depth_scale"] = assoc.A_at_depth_scale
     flat = {}
     for name, A in methods.items():
         for key, val in _counts(A, gt, assoc.proj.valid, obj_cols).items():
@@ -189,11 +199,10 @@ def summarise_counts(counts):
                   "n_pos": c["n_pos"], "n_unmatched": c["n_unmatched"]}
     return out
 
+
 def annotation_footprints(nusc, sample_token, cam_token):
     """Ground footprints of annotated boxes in the camera frame, as (4, 2) X-Z arrays."""
-    cam_rec = nusc.get("sample_data", cam_token)
-    c_cal = nusc.get("calibrated_sensor", cam_rec["calibrated_sensor_token"])
-    c_ego = nusc.get("ego_pose", cam_rec["ego_pose_token"])
+    c_cal, c_ego = _sensor_records(nusc, cam_token)
     out = []
     for ann in nusc.get("sample", sample_token)["anns"]:
         box = nusc.get_box(ann)
