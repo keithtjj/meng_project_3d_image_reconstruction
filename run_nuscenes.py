@@ -9,23 +9,26 @@ Per keyframe:
   * per-segment depth statistics and a labelled depth image
   * --lidar validate     compare depth estimates with projected LiDAR
   * --radar heuristic    window / depth-consistent radar association
-  * --radar cost         two-stage cost-matrix association (requires metric depth):
-                           stage 1  assign radar points to segments with cost
-                                    exp(|Z - s*D| / tau) at a fixed scale (default 1)
-                           stage 2  depth scale = median Z / D over associated points
-      --eval-assoc       score the association against 3D box annotations
-      --dense-depth      whole-image metric depth with the stage 2 scale,
-                         compared with LiDAR when --lidar validate is set
-Results are pooled over the selected keyframes into
-<scene>_<camera>_aggregate.json, including a depth scale pooled over the scene
-and radar / LiDAR ratios per range bin.
+  * --radar cost         cost-matrix association (requires metric depth): radar
+                         points are assigned to segments by range and azimuth
+                         against the reconstructed surfaces; each assigned point
+                         gives a factor (true / predicted depth) at its matched pixel
+      --eval-assoc       score the association against annotations (--eval-gt:
+                         3D boxes, or nuScenes-lidarseg / panoptic point labels)
+      --dense-depth      dense metric depth from per-segment radar factors
+                         (average factor for segments without radar), compared
+                         with LiDAR and with the base Depth Anything depth
+      --assoc-only       image overlay only (no cost curve or factor panels)
+A depth-vs-range plot (metric depth against LiDAR depth and against associated
+radar depth) is saved per keyframe and pooled over the scene.
 
 Usage:
     python run_nuscenes.py --list-scenes
-    python run_nuscenes.py --scene scene-0061 --samples all --depth metric \\
+    python run_nuscenes.py --scene scene-0103 --samples all --depth metric \\
+        --lidar validate --assoc-only --eval-assoc --dense-depth
+    python run_nuscenes.py --scene scene-0103 --samples all --depth metric \\
         --lidar validate --radar cost --eval-assoc --dense-depth
-    python run_nuscenes.py --scene scene-0061 --samples all --depth metric \\
-        --radar cost --set assoc.scale_source=single --set assoc.scale_gate_factor=2
+    python run_nuscenes.py --all-scenes --samples 0 --depth metric --lidar validate
 """
 
 import argparse
@@ -38,23 +41,30 @@ from nuscenes.nuscenes import NuScenes
 
 from segdepth.analysis import compute_segment_depths
 from segdepth.cli import add_model_args, apply_overrides, build_pipeline, model_ids, parse_samples
-from segdepth.config import AssocConfig
-from segdepth.nusc.assignment_eval import (annotation_footprints, evaluate_assignment,
-                                           summarise_counts)
+from segdepth.config import EXTENT, RADAR_IGNORE, AssocConfig
+from segdepth.nusc.assignment_eval import (annotation_footprints, assignment_status,
+                                           evaluate_assignment, summarise_counts)
+from segdepth.nusc.depth_compare import bootstrap_delta, compare_frame, per_segment
 from segdepth.nusc.lidar import add_lidar_stats, project_lidar
-from segdepth.nusc.radar_association import (CostMatrixAssociator, curve_minimum,
+from segdepth.nusc.radar_association import (NONE, RANGE_BINS, CostMatrixAssociator,
                                              ratio_by_range, render_association_figure,
-                                             render_bev)
+                                             render_association_overlay, render_bev)
 from segdepth.nusc.radar_heuristic import add_radar_stats, project_zero_elevation
+from segdepth.nusc.range_plots import render_depth_vs_range
 from segdepth.nusc.scenes import (CAMERAS, list_scenes, load_camera_frame,
                                   resolve_scene, scene_sample_tokens)
+from segdepth.nusc.segment_depth import (SOURCE_FALLBACK, SOURCE_OWN,
+                                         per_point_factors, range_map, render_segment_depth,
+                                         segment_dense_depth, segment_lidar_factors)
 from segdepth.nusc.sensors import CameraModel, load_radar_points
 from segdepth.reporting import print_table, save_json, save_results
 from segdepth.visualisation import render_labeled_depth_image
 
 DENSE_EVAL_MAX_DEPTH = 80.0     # metric outdoor model range
+BIN_NAMES = [f"{lo}-{hi} m" for lo, hi in RANGE_BINS]
 
 nusc = None
+
 
 # --------------------------------------------------------------------------- #
 # Arguments
@@ -67,7 +77,9 @@ def parse_args():
     g.add_argument("--dataroot", default="nscenes", help="(default: %(default)s)")
     g.add_argument("--version", default="v1.0-mini", help="(default: %(default)s)")
     g.add_argument("--list-scenes", action="store_true", help="list scenes and exit")
-    g.add_argument("--scene", default="0", help="scene name or index (default: first scene)")
+    g.add_argument("--scene", default=None,
+                   help="scene name or index (default: first scene unless --all-scenes)")
+    g.add_argument("--all-scenes", action="store_true", help="run on all available scenes")
     g.add_argument("--samples", default="0", metavar="SPEC",
                    help="keyframes: all, 5, 0-9 or 0,4,10-12 (default: %(default)s)")
     g.add_argument("--camera", default="CAM_FRONT", choices=CAMERAS)
@@ -83,10 +95,14 @@ def parse_args():
                    help="keep radar points removed by the devkit's quality filters")
 
     g = p.add_argument_group("analyses (require --radar cost)")
+    g.add_argument("--assoc-only", action="store_true",
+                   help="implies --radar cost; image overlay only (no cost curve or factor panels)")
     g.add_argument("--eval-assoc", action="store_true",
-                   help="score the association against 3D box annotations")
+                   help="score the association against annotations")
+    g.add_argument("--eval-gt", choices=("boxes", "lidarseg", "panoptic"), default="boxes",
+                   help="ground truth for --eval-assoc (default: %(default)s)")
     g.add_argument("--dense-depth", action="store_true",
-                   help="whole-image metric depth with the stage 2 depth scale")
+                   help="dense metric depth from per-segment radar factors")
     g.add_argument("--bev-range", type=float, default=60.0,
                    help="forward range of the bird's-eye view in metres (default: %(default)s)")
     g.add_argument("--no-bev-boxes", action="store_true",
@@ -111,7 +127,17 @@ def parse_args():
     args = p.parse_args()
     if args.list_scenes:
         return args
+
+    if args.all_scenes and args.scene is not None:
+        p.error("--all-scenes and --scene are mutually exclusive")
+    if not args.all_scenes and args.scene is None:
+        args.scene = "0"
+
     if args.radar == "optimised":
+        args.radar = "cost"
+    if args.assoc_only:
+        if args.radar == "heuristic":
+            p.error("--assoc-only uses --radar cost")
         args.radar = "cost"
 
     _, metric = model_ids(args)
@@ -125,6 +151,8 @@ def parse_args():
         apply_overrides(args.set, {"assoc": args.assoc_cfg})
     except ValueError as e:
         p.error(str(e))
+    if args.assoc_only:
+        args.assoc_cfg.cost_curve = False
     if args.dense_depth and args.lidar == "off":
         print("Note: --dense-depth without --lidar validate estimates depth but cannot evaluate it.")
     return args
@@ -152,16 +180,24 @@ class Frame:
 @dataclass
 class Totals:
     eval_counts: Counter = field(default_factory=Counter)
-    scales: list = field(default_factory=list)        # (depth scale, assoc scale, LiDAR scale or None)
-    radar_pairs: list = field(default_factory=list)   # (radar range, per-pair scale) arrays
-    scale_curves: list = field(default_factory=list)  # registration curves on the common grid
-    grid_s: object = None
-    dense: list = field(default_factory=list)
+    global_factors: list = field(default_factory=list)  # per frame: filtered per-point factors
+    lidar_scales: list = field(default_factory=list)    # per frame: LiDAR / metric median scale
+    dense: list = field(default_factory=list)           # per frame, at LiDAR pixels: base, LiDAR,
+                                                        # segment depth, source, label, global
+    seg_check: list = field(default_factory=list)       # per segment: factor vs LiDAR factor
+    coverage: Counter = field(default_factory=Counter)
+    saturation: Counter = field(default_factory=Counter)
+    range_lidar: list = field(default_factory=list)
+    range_radar: list = field(default_factory=list)
+
 
 # --------------------------------------------------------------------------- #
-# Depth metrics
+# Metrics and printing helpers
 # --------------------------------------------------------------------------- #
 def depth_metrics(pred, gt):
+    pred, gt = np.asarray(pred, float), np.asarray(gt, float)
+    ok = np.isfinite(pred) & (pred > 0)
+    pred, gt = pred[ok], gt[ok]
     if not len(gt):
         return None
     r = np.maximum(pred / gt, gt / pred)
@@ -170,10 +206,98 @@ def depth_metrics(pred, gt):
             "delta_1_25": round(float(np.mean(r < 1.25)), 4)}
 
 
+def depth_metrics_by_bin(pred, gt):
+    out = {}
+    for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
+        b = (gt >= lo) & (gt < hi)
+        out[name] = depth_metrics(pred[b], gt[b]) if b.any() else None
+    return out
+
+
+def used_factors(assoc, cfg):
+    """Per-point factors as used by segment_dense_depth (same assignment and filter)."""
+    s = per_point_factors(assoc, cfg.seg_range_factor)[3]
+    return s[np.isfinite(s) & (s >= cfg.seg_factor_min) & (s <= cfg.seg_factor_max)]
+
+
+def _f(x, nd=3):
+    return "-" if x is None else f"{x:.{nd}f}"
+
+
+def _pct(x):
+    return "-" if x is None else f"{100 * x:+.1f}%"
+
+
+def _bias(x):
+    return "-" if x is None else f"{100 * (np.exp(x) - 1):+.1f}%"
+
+
+def _print_assoc(metrics, header):
+    n_pos = next(iter(metrics.values()))["n_pos"] if metrics else 0
+    print(f"{header} (points with ground truth: {n_pos})")
+    for m, s in metrics.items():
+        line = (f"  {m:<15} recall {_f(s['recall'])}  precision {_f(s['precision'])}  "
+                f"false-object {_f(s['false_object_rate'])}")
+        if "recall_thing" in s:
+            line += (f"  | thing {_f(s['recall_thing'])}  stuff {_f(s['recall_stuff'])}  "
+                     f"label acc {_f(s['label_accuracy'])}  clutter assigned "
+                     f"{_f(s['clutter_assigned_rate'])}")
+        print(line)
+
+
 def _print_metrics(name, st):
     if st:
-        print(f"  {name:<28} AbsRel {st['abs_rel']:.3f}  RMSE {st['rmse_m']:.2f} m  "
+        print(f"  {name:<34} AbsRel {st['abs_rel']:.3f}  RMSE {st['rmse_m']:.2f} m  "
               f"d<1.25 {st['delta_1_25']:.3f}  (n={st['n']})")
+
+
+def _print_bin_table(title, table, key, fmt):
+    print(f"  {title}")
+    print("    " + f"{'':<34}" + "".join(f"{b:>11}" for b in BIN_NAMES))
+    for name, by in table.items():
+        cells = [fmt.format(by[b][key]) if by.get(b) else "-" for b in BIN_NAMES]
+        print(f"    {name:<34}" + "".join(f"{c:>11}" for c in cells))
+
+
+def _print_ratio_table(title, columns):
+    columns = {k: v for k, v in columns.items() if v}
+    if not columns:
+        return
+    print(f"  {title}")
+    print("    " + f"{'':<10}" + "".join(f"{k:>22}" for k in columns))
+    for b in BIN_NAMES:
+        cells = [f"{c[b]['median']:.3f} (n={c[b]['n']})" if b in c else "-"
+                 for c in columns.values()]
+        print(f"    {b:<10}" + "".join(f"{x:>22}" for x in cells))
+
+
+def _print_saturation(sat):
+    print("  LiDAR points excluded because metric depth is saturated or invalid:")
+    print("    " + f"{'':<10}" + "".join(f"{b:>11}" for b in BIN_NAMES))
+    cells = ["-" if sat[b]["excluded_frac"] is None else f"{100 * sat[b]['excluded_frac']:.1f}%"
+             for b in BIN_NAMES]
+    print("    " + f"{'excluded':<10}" + "".join(f"{c:>11}" for c in cells))
+    print("    " + f"{'points':<10}" + "".join(f"{sat[b]['lidar_points']:>11}" for b in BIN_NAMES))
+
+
+def _print_vs_base(cmp, title):
+    print(f"  {title}")
+    print(f"    {'':<20}{'n':>8}{'base AbsRel':>13}{'new AbsRel':>12}{'change':>9}"
+          f"{'base bias':>11}{'new bias':>10}{'win':>7}{'loss':>7}")
+
+    def row(name, c):
+        if not c:
+            return
+        b, n = c["base"], c["new"]
+        print(f"    {name:<20}{c['n']:>8}{b['abs_rel']:>13.3f}{n['abs_rel']:>12.3f}"
+              f"{_pct(c['rel_change_abs_rel']):>9}{_bias(b['log_bias']):>11}"
+              f"{_bias(n['log_bias']):>10}{100 * c['win_rate']:>6.0f}%"
+              f"{100 * c['loss_rate']:>6.0f}%")
+
+    row("overall", cmp["overall"])
+    for group in ("by_true_depth", "by_source", "by_class"):
+        for k, c in cmp.get(group, {}).items():
+            row(k, c)
 
 
 # --------------------------------------------------------------------------- #
@@ -205,84 +329,191 @@ def run_radar_heuristic(f, pts):
           f"{rep['radar_points_in_image']} points assigned to {rep['segments_with_radar']} segments")
 
 
+def collect_range_points(f, assoc, status, totals):
+    """LiDAR and associated radar points for the depth-vs-range plot."""
+    lidar = None
+    if f.lidar_uvz is not None:
+        u, v, z = f.lidar_uvz
+        md = np.where(f.pred["metric_valid"], f.pred["metric_depth"], np.nan)[v, u]
+        ok = np.isfinite(md) & (z > 0) & (z <= DENSE_EVAL_MAX_DEPTH)
+        lidar = (z[ok].astype(float), md[ok].astype(float))
+        totals.range_lidar.append(lidar)
+    idx = np.flatnonzero((assoc.A != NONE) & (assoc.k_match != NONE))
+    d = assoc.px_d[assoc.k_match[idx]]
+    radar = {"z": assoc.pair_s[idx] * d, "d": d,
+             "thing": np.array([assoc.labels[j] in EXTENT for j in assoc.A[idx]], dtype=bool),
+             "status": None if status is None else np.asarray(status, dtype=object)[idx]}
+    totals.range_radar.append(radar)
+    render_depth_vs_range(f.out_dir / f"{f.stem}_depth_vs_range.png", lidar=lidar, radar=radar,
+                          corr=None, title=f.stem)
+
+
 def run_radar_cost(args, f, pts, totals):
-    pred = f.pred
-    print("Radar association (two-stage cost matrix, metric depth):")
+    pred, cfg = f.pred, args.assoc_cfg
+    print("Radar association (range-azimuth cost matrix, metric depth):")
     try:
         assoc = CostMatrixAssociator(pts, f.cam, pred["seg_map"], pred["metric_depth"],
-                                     f.results, args.assoc_cfg,
-                                     metric_valid=pred["metric_valid"])
+                                     f.results, cfg, metric_valid=pred["metric_valid"])
         assoc.fit()
     except ValueError as e:
         print(f"Radar association skipped: {e}")
         return
-    assoc.estimate_depth_scale()
+
     summary = assoc.summary()
+    fac = used_factors(assoc, cfg)
+    totals.global_factors.append(fac)
+    summary["global_factor"] = round(float(np.median(fac)), 4) if len(fac) else None
     if f.lidar_scale is not None:
         summary["lidar_scale"] = f.lidar_scale
-        print(f"  LiDAR scale for comparison: {f.lidar_scale:.3f}")
-    totals.scales.append((assoc.depth_scale, assoc.assoc_scale, f.lidar_scale))
-    totals.radar_pairs.append((assoc.scale_Z, assoc.scale_pair_s))
-    if assoc.scale_curve is not None:
-        totals.scale_curves.append(assoc.scale_curve)
-        totals.grid_s = assoc.grid_s
+        totals.lidar_scales.append(f.lidar_scale)
+        if summary["global_factor"] is not None:
+            print(f"  global radar factor {summary['global_factor']:.3f} "
+                  f"(n={len(fac)}), LiDAR scale {f.lidar_scale:.3f}")
     f.meta["radar_association"] = summary
-    assoc.annotate_results()
 
-    save_json(assoc.point_table(), f.out_dir / f"{f.stem}_radar_points.json")
-    render_association_figure(f.image, assoc, f.out_dir / f"{f.stem}_radar_assoc.png",
-                              lidar_scale=f.lidar_scale)
-    boxes = None if args.no_bev_boxes else annotation_footprints(nusc, f.sample_token, f.cam_token)
-    render_bev(assoc, f.out_dir / f"{f.stem}_radar_bev.png", lidar_uvz=f.lidar_uvz,
-               boxes=boxes, max_range=args.bev_range)
+    # Per-segment radar factors (needed by the tables and figures below)
+    sd = None
+    if args.dense_depth:
+        sd = segment_dense_depth(assoc, pred["metric_depth"], pred["metric_valid"])
+        assoc.annotate_results(factor_of=sd.factor_of, fallback=sd.fallback_factor)
+    else:
+        assoc.annotate_results()
 
+    status = None
     if args.eval_assoc:
-        ev = evaluate_assignment(nusc, f.sample_token, f.cam_token, assoc)
+        kw = {} if args.eval_gt == "boxes" else {"gt_source": args.eval_gt}
+        ev, gt, obj_cols = evaluate_assignment(nusc, f.sample_token, f.cam_token, assoc,
+                                               return_gt=True, **kw)
         summary["evaluation"] = ev
         totals.eval_counts.update(ev["counts"])
-        print(f"Association vs annotations: {ev['metrics']}")
+        status = assignment_status(assoc.A, gt, obj_cols, assoc.proj.valid)
+        summary["evaluation_status"] = dict(Counter(status.tolist()))
+        _print_assoc(ev["metrics"], f"Association vs {args.eval_gt}")
 
-    if args.dense_depth:
-        run_dense_depth(args, f, assoc, totals)
+    table = assoc.point_table()
+    if status is not None:
+        for row, st in zip(table, status):
+            row["eval_status"] = st
+    save_json(table, f.out_dir / f"{f.stem}_radar_points.json")
+
+    assoc_png = f.out_dir / f"{f.stem}_radar_assoc.png"
+    if args.assoc_only:
+        render_association_overlay(f.image, assoc, assoc_png, status=status)
+    else:
+        render_association_figure(f.image, assoc, assoc_png, seg_depth=sd,
+                                  lidar_scale=f.lidar_scale, status=status)
+    boxes = None if args.no_bev_boxes else annotation_footprints(nusc, f.sample_token, f.cam_token)
+    render_bev(assoc, f.out_dir / f"{f.stem}_radar_bev.png", lidar_uvz=f.lidar_uvz,
+               boxes=boxes, max_range=args.bev_range, seg_depth=sd)
+    collect_range_points(f, assoc, status, totals)
+
+    if sd is not None:
+        run_dense_depth(args, f, assoc, sd, totals)
 
 
-def run_dense_depth(args, f, assoc, totals):
-    pred = f.pred
-    md = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(np.float32)
-    s = assoc.depth_scale
+def run_dense_depth(args, f, assoc, sd, totals):
+    """Report and evaluate the dense depth from per-segment radar factors, and
+    compare it with the base Depth Anything metric depth."""
+    pred, cfg = f.pred, args.assoc_cfg
+    sm = sd.summary()
+
+    for r in f.results:                                   # per-segment table entries
+        sid = int(r["segment_id"])
+        r["depth_factor"] = round(sd.factor_of.get(sid, sd.fallback_factor), 3)
+        r["depth_factor_source"] = "radar" if sid in sd.factor_of else "fallback"
+
+    share = sm["pixel_share_own_radar"]
+    print(f"Dense depth: {sm['segments_with_radar']} segments calibrated by their own radar points"
+          f" ({'-' if share is None else f'{100 * share:.1f}%'} of valid pixels); fallback factor "
+          f"{sd.fallback_factor:.3f} ({sd.fallback_method}) elsewhere; global factor "
+          f"{sd.global_factor:.3f}")
+    totals.coverage["own"] += int((sd.source == SOURCE_OWN).sum())
+    totals.coverage["fallback"] += int((sd.source == SOURCE_FALLBACK).sum())
     if args.save_arrays:
-        np.save(f.out_dir / f"{f.stem}_depth_assoc_scaled.npy", md * s)
-    f.meta["dense_depth"] = {"scale": s, "scale_source": assoc.depth_scale_info["source"]}
+        np.save(f.out_dir / f"{f.stem}_depth_segment.npy", sd.depth)
+        np.save(f.out_dir / f"{f.stem}_range_segment.npy", range_map(sd.depth, f.cam))
+        np.save(f.out_dir / f"{f.stem}_depth_source.npy", sd.source)
+    f.meta["dense_depth"] = sm
+
+    out_png = f.out_dir / f"{f.stem}_dense_depth.png"
+    md = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(float)  # base depth
     if f.lidar_uvz is None:
+        render_segment_depth(f.image, assoc, sd, out_png, base_depth=md,
+                             max_depth=DENSE_EVAL_MAX_DEPTH)
         return
 
     u, v, z = f.lidar_uvz
-    common = np.isfinite(md[v, u]) & (z > 0) & (z <= DENSE_EVAL_MAX_DEPTH)
-    pm, g = md[v, u][common].astype(float), z[common].astype(float)
-    totals.dense.append({"pred": pm, "gt": g, "s_frame": s, "s_lidar": f.lidar_scale})
+    raw = md[v, u]
+    in_range = (z > 0) & (z <= DENSE_EVAL_MAX_DEPTH)
+    for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
+        b = in_range & (z >= lo) & (z < hi)
+        totals.saturation[f"{name}|total"] += int(b.sum())
+        totals.saturation[f"{name}|valid"] += int((b & np.isfinite(raw)).sum())
 
-    scales = {"metric_unscaled": 1.0, "metric_assoc_scaled": s}
+    # Same LiDAR points for every map: in range, base valid, not in an excluded segment
+    ok = in_range & np.isfinite(raw)
+    pm, g = raw[ok], z[ok].astype(float)
+    dn, src = sd.depth[v, u][ok].astype(float), sd.source[v, u][ok]
+    seg_ids = assoc.seg_map[v, u][ok]
+    label_of = {int(r["segment_id"]): r["label"] for r in f.results}
+    lab = np.array([label_of.get(int(s_), "unlabelled") for s_ in seg_ids], dtype=object)
+    totals.dense.append({"pred": pm, "gt": g, "seg": dn, "src": src, "label": lab,
+                         "global": sd.global_factor * pm, "lidar_scale": f.lidar_scale})
+
+    maps = {"metric_unscaled": pm, "radar_segment": dn,
+            "radar_global_scale": sd.global_factor * pm}
     if f.lidar_scale is not None:
-        scales["metric_lidar_scaled"] = f.lidar_scale            # oracle upper bound
-    print(f"\nDense metric depth vs LiDAR (up to {DENSE_EVAL_MAX_DEPTH:.0f} m):")
+        maps["oracle_lidar_scale"] = f.lidar_scale * pm
+    print(f"Dense metric depth vs LiDAR (up to {DENSE_EVAL_MAX_DEPTH:.0f} m):")
     rep = {}
-    for name, k in scales.items():
-        rep[name] = depth_metrics(k * pm, g)
+    for name, m in maps.items():
+        rep[name] = depth_metrics(m, g)
         _print_metrics(name, rep[name])
+    for key, code in (("own_radar", SOURCE_OWN), ("fallback", SOURCE_FALLBACK)):
+        b = src == code
+        rep[f"radar_segment_{key}"] = depth_metrics(dn[b], g[b])
+        _print_metrics(f"  radar_segment, {key} pixels", rep[f"radar_segment_{key}"])
     f.meta["dense_depth"]["lidar_comparison"] = rep
+
+    # Comparison with the base Depth Anything depth on the same LiDAR points
+    cmp = compare_frame(pm, dn, g, src, lab)
+    o = cmp["overall"]
+    if o:
+        print(f"Radar-calibrated vs base Depth Anything: AbsRel {o['base']['abs_rel']:.3f} -> "
+              f"{o['new']['abs_rel']:.3f} ({_pct(o['rel_change_abs_rel'])}), "
+              f"bias {_bias(o['base']['log_bias'])} -> {_bias(o['new']['log_bias'])}, "
+              f"better at {100 * o['win_rate']:.0f}% / worse at {100 * o['loss_rate']:.0f}% "
+              f"of LiDAR points")
+    f.meta["dense_depth"]["vs_base"] = cmp
+    save_json(per_segment(pm, dn, g, seg_ids, label_of, sd.factor_of, sd.fallback_factor),
+              f.out_dir / f"{f.stem}_depth_vs_base_segments.json")
+
+    # Validation: each segment's factor against its LiDAR factor (excluded segments skipped)
+    excl = {l.lower() for l in getattr(cfg, "seg_exclude_labels", ())}
+    for sid, (lfac, n) in segment_lidar_factors(assoc.seg_map, md, u, v, z,
+                                                max_depth=DENSE_EVAL_MAX_DEPTH).items():
+        label = label_of.get(sid, "?")
+        if label.lower() in excl:
+            continue
+        totals.seg_check.append({"source": "radar" if sid in sd.factor_of else "fallback",
+                                 "factor": sd.factor_of.get(sid, sd.fallback_factor),
+                                 "lidar": lfac, "label": label})
+
+    render_segment_depth(f.image, assoc, sd, out_png, lidar_uvz=(u[ok], v[ok], g),
+                         base_depth=md, max_depth=DENSE_EVAL_MAX_DEPTH)
 
 
 def write_frame(args, f):
     pred = f.pred
     has_metric = pred["metric_depth"] is not None
     print()
-    print_table(f.results, lidar=args.lidar != "off", radar=args.radar != "off", metric=has_metric)
-    lv = f.meta.get("lidar_validation")
-    if lv:
-        print(f"\nSpearman rho (relative depth vs LiDAR): "
-              f"{lv['spearman_rho_reldepth_vs_lidar']} over {lv['segments_with_lidar']} segments")
-        if has_metric:
-            print(f"Metric depth vs LiDAR: {lv.get('metric_vs_lidar')}")
+    hide = RADAR_IGNORE if args.radar != "off" else ("sky",)
+    print_table(f.results, lidar=args.lidar != "off", radar=args.radar != "off",
+                metric=has_metric, corrected=args.dense_depth, hide_labels=hide)
+    mv = (f.meta.get("lidar_validation") or {}).get("metric_vs_lidar")
+    if mv:
+        print(f"Metric vs LiDAR: AbsRel {mv['abs_rel']:.3f}, d<1.25 {mv['delta_1.25']:.3f}, "
+              f"median scale {mv['median_scale_gt_over_pred']:.3f} (n={mv['n']})")
 
     save_results(f.results, f.out_dir, f.stem)
     render_labeled_depth_image(
@@ -298,91 +529,185 @@ def write_frame(args, f):
 
 
 def write_aggregate(args, scene, n_frames, totals, out_dir):
+    cfg = getattr(args, "assoc_cfg", AssocConfig())
     agg = {"frames": n_frames,
            "settings": {"set": args.set, "lidar": args.lidar,
+                        "assoc_only": getattr(args, "assoc_only", False),
+                        "eval_gt": getattr(args, "eval_gt", "boxes"),
                         "assoc": {k: (sorted(v) if isinstance(v, frozenset) else v)
-                                  for k, v in vars(args.assoc_cfg).items()}
-                        if hasattr(args, "assoc_cfg") else None}}
+                                  for k, v in vars(cfg).items()}}}
     n_base = len(agg)
 
-    scene_scale = None
-    if totals.scales:
-        ds = np.array([a for a, _, _ in totals.scales])
-        sa = np.array([b for _, b, _ in totals.scales])
-        sc = {"per_frame": [round(float(a), 4) for a in ds],
-              "median": round(float(np.median(ds)), 4),
-              "iqr": [round(float(np.percentile(ds, 25)), 4), round(float(np.percentile(ds, 75)), 4)],
-              "assoc_scale_median": round(float(np.median(sa)), 4)}
-        lid = np.array([(a, c) for a, _, c in totals.scales if c is not None])
-        if len(lid):
-            sc["lidar_median"] = round(float(np.median(lid[:, 1])), 4)
-            sc["median_abs_diff_vs_lidar"] = round(float(np.median(np.abs(lid[:, 0] - lid[:, 1]))), 4)
-        R = np.concatenate([q[0] for q in totals.radar_pairs]) if totals.radar_pairs else np.zeros(0)
-        Sp = np.concatenate([q[1] for q in totals.radar_pairs]) if totals.radar_pairs else np.zeros(0)
-        if totals.scale_curves:
-            # Joint registration over all frames: minimum of the summed curves
-            scene_scale = curve_minimum(totals.grid_s, np.sum(totals.scale_curves, axis=0))
-            sc["scene_pooled_method"] = "registration (summed curves)"
-        elif len(Sp):
-            scene_scale = float(np.median(Sp))
-            sc["scene_pooled_method"] = "median of pair scales"
-        if scene_scale is not None:
-            sc["scene_pooled"] = round(scene_scale, 4)
-            sc["scene_pooled_points"] = int(len(Sp))
-        if len(Sp):
-            sc["radar_ratio_by_range"] = ratio_by_range(R, Sp)
-        agg["scale"] = sc
+    # ---- Global factor (single-scale baseline from the per-point factors) ----
+    scene_factor = None
+    if totals.global_factors:
+        allf = np.concatenate(totals.global_factors)
+        gf = {"n_points": int(len(allf))}
+        if len(allf):
+            scene_factor = float(np.median(allf))
+            gf["scene_median"] = round(scene_factor, 4)
+            gf["iqr"] = [round(float(np.percentile(allf, 25)), 4),
+                         round(float(np.percentile(allf, 75)), 4)]
+        if totals.lidar_scales:
+            gf["lidar_scale_median"] = round(float(np.median(totals.lidar_scales)), 4)
+        agg["global_factor"] = gf
 
     if totals.eval_counts:
         agg["association"] = summarise_counts(totals.eval_counts)
 
+    # ---- Depth vs range ----
+    if totals.range_radar:
+        lidar = None
+        if totals.range_lidar:
+            lidar = tuple(np.concatenate([q[i] for q in totals.range_lidar]) for i in range(2))
+        radar = {k: np.concatenate([q[k] for q in totals.range_radar]) for k in ("z", "d", "thing")}
+        st = [q["status"] for q in totals.range_radar]
+        radar["status"] = np.concatenate(st) if all(s is not None for s in st) else None
+        render_depth_vs_range(out_dir / f"{scene['name']}_{args.camera}_depth_vs_range.png",
+                              lidar=lidar, radar=radar, corr=None,
+                              title=f"{scene['name']}: {n_frames} keyframe(s)")
+        rng = {"radar_all": ratio_by_range(radar["z"], radar["z"] / radar["d"])}
+        if radar["status"] is not None:
+            for key in ("correct", "incorrect"):
+                sel = radar["status"] == key
+                rng[f"radar_{key}"] = ratio_by_range(radar["z"][sel], radar["z"][sel] / radar["d"][sel])
+        if lidar is not None:
+            rng["lidar"] = ratio_by_range(lidar[0], lidar[0] / lidar[1])
+        agg["sensor_over_metric_by_sensor_depth"] = rng
+
+    # ---- Dense depth ----
     if totals.dense:
-        P = np.concatenate([d["pred"] for d in totals.dense])
-        G = np.concatenate([d["gt"] for d in totals.dense])
-        Sf = np.concatenate([np.full(len(d["gt"]), d["s_frame"]) for d in totals.dense])
-        dd = {"metric_unscaled": depth_metrics(P, G),
-              "metric_assoc_scaled_frame": depth_metrics(Sf * P, G)}
-        if scene_scale is not None:
-            dd["metric_assoc_scaled_scene"] = depth_metrics(scene_scale * P, G)
-        if all(d["s_lidar"] is not None for d in totals.dense):
-            Sl = np.concatenate([np.full(len(d["gt"]), d["s_lidar"]) for d in totals.dense])
-            dd["metric_lidar_scaled"] = depth_metrics(Sl * P, G)
-        agg["dense_depth"] = dd
-        agg["lidar_ratio_by_range"] = ratio_by_range(G, G / P)
+        def cat(key):
+            return np.concatenate([d[key] for d in totals.dense])
+
+        P, G, Dn, Src = cat("pred"), cat("gt"), cat("seg"), cat("src")
+        maps = {"metric_unscaled": P, "radar_segment": Dn,
+                "radar_global_scale_frame": cat("global")}
+        if scene_factor is not None:
+            maps["radar_global_scale_scene"] = scene_factor * P
+        if all(d["lidar_scale"] is not None for d in totals.dense):
+            maps["oracle_lidar_scale_frame"] = np.concatenate(
+                [d["lidar_scale"] * d["pred"] for d in totals.dense])
+        agg["dense_depth"] = {k: depth_metrics(v, G) for k, v in maps.items()}
+        agg["dense_depth_by_source"] = {
+            name: {"share_of_lidar_points": round(float(b.mean()), 4),
+                   **{k: depth_metrics(v[b], G[b]) for k, v in maps.items()}}
+            for name, b in (("own_radar", Src == SOURCE_OWN), ("fallback", Src == SOURCE_FALLBACK))}
+        agg["dense_depth_by_true_depth"] = {k: depth_metrics_by_bin(v, G) for k, v in maps.items()}
+
+        # Radar-calibrated vs base Depth Anything (same points), with a frame bootstrap
+        agg["vs_base"] = compare_frame(P, Dn, G, Src, cat("label"))
+        agg["vs_base"]["bootstrap_frames"] = bootstrap_delta(
+            [(d["pred"], d["seg"], d["gt"]) for d in totals.dense])
+
+    if totals.coverage:
+        t = totals.coverage["own"] + totals.coverage["fallback"]
+        agg["pixel_share_own_radar"] = round(totals.coverage["own"] / t, 4) if t else None
+
+    if totals.seg_check:
+        chk = {}
+        for src in ("radar", "fallback"):
+            q = [x for x in totals.seg_check if x["source"] == src]
+            if q:
+                e = np.array([x["factor"] / x["lidar"] - 1.0 for x in q])
+                chk[src] = {"segments": len(q),
+                            "median_rel_diff": round(float(np.median(e)), 4),
+                            "median_abs_rel_diff": round(float(np.median(np.abs(e))), 4)}
+        agg["segment_factor_vs_lidar"] = chk
+
+    if totals.saturation:
+        agg["saturation"] = {}
+        for name in BIN_NAMES:
+            t, v = totals.saturation[f"{name}|total"], totals.saturation[f"{name}|valid"]
+            agg["saturation"][name] = {"lidar_points": t,
+                                       "excluded_frac": round(1 - v / t, 4) if t else None}
 
     if len(agg) == n_base:
         return
 
-    print(f"\nAggregate over {n_frames} keyframe(s):")
-    if "scale" in agg:
-        sc = agg["scale"]
-        line = f"  depth scale (per frame): median {sc['median']} (IQR {sc['iqr'][0]}-{sc['iqr'][1]})"
-        if "scene_pooled" in sc:
-            line += f"; pooled over scene {sc['scene_pooled']} ({sc['scene_pooled_points']} points)"
-        if "lidar_median" in sc:
-            line += f"; LiDAR median {sc['lidar_median']}"
-        print(line)
-        if args.assoc_cfg.fit_scale:
-            print(f"  association scale (fitted): median {sc['assoc_scale_median']}")
-    for m, s in agg.get("association", {}).items():
-        print(f"  {m:<15} recall {s['recall']}  precision {s['precision']}  "
-              f"false-object {s['false_object_rate']}  (n_pos {s['n_pos']})")
-    for m, o in agg.get("dense_depth", {}).items():
-        _print_metrics(m, o)
-    rr = agg.get("scale", {}).get("radar_ratio_by_range", {})
-    lr = agg.get("lidar_ratio_by_range", {})
-    if rr or lr:
-        print("  ratio by range (true / metric):          radar                 LiDAR")
-        for key in dict.fromkeys(list(rr) + list(lr)):
-            a = f"{rr[key]['median']:.3f} (n={rr[key]['n']})" if key in rr else "-"
-            b = f"{lr[key]['median']:.3f} (n={lr[key]['n']})" if key in lr else "-"
-            print(f"    {key:<10} {a:>28}  {b:>22}")
+    # ---- Print ----
+    print(f"\nAggregate over {n_frames} keyframe(s) of {scene['name']}:")
+    if "association" in agg:
+        _print_assoc(agg["association"], f"Association vs {agg['settings']['eval_gt']}")
+    rng = agg.get("sensor_over_metric_by_sensor_depth")
+    if rng:
+        _print_ratio_table("Sensor depth / metric depth, binned by sensor depth:",
+                           {"LiDAR": rng.get("lidar"), "radar all": rng.get("radar_all"),
+                            "radar correct": rng.get("radar_correct"),
+                            "radar incorrect": rng.get("radar_incorrect")})
+    gf = agg.get("global_factor", {})
+    if "scene_median" in gf:
+        msg = (f"  global radar factor (scene median of {gf['n_points']} per-point factors): "
+               f"{gf['scene_median']:.3f}, IQR {gf['iqr'][0]:.3f}-{gf['iqr'][1]:.3f}")
+        if "lidar_scale_median" in gf:
+            msg += f"; LiDAR scale median {gf['lidar_scale_median']:.3f}"
+        print(msg)
+
+    if "dense_depth" in agg:
+        share = agg.get("pixel_share_own_radar")
+        print(f"  Dense depth vs LiDAR (own radar factor on "
+              f"{'-' if share is None else f'{100 * share:.1f}%'} of valid pixels):")
+        for m, o in agg["dense_depth"].items():
+            _print_metrics(m, o)
+        for name, by in agg["dense_depth_by_source"].items():
+            print(f"  {name} pixels ({100 * by['share_of_lidar_points']:.1f}% of LiDAR points):")
+            for m, o in by.items():
+                if m != "share_of_lidar_points":
+                    _print_metrics(m, o)
+        _print_bin_table("AbsRel by true depth:", agg["dense_depth_by_true_depth"], "abs_rel", "{:.3f}")
+        if "vs_base" in agg:
+            _print_vs_base(agg["vs_base"], "Radar-calibrated vs base Depth Anything "
+                                           "(same LiDAR points):")
+            bs = agg["vs_base"].get("bootstrap_frames")
+            if bs:
+                print(f"    AbsRel change {bs['delta_abs_rel']:+.4f}, 95% interval over "
+                      f"{bs['frames']} frames [{bs['ci95'][0]:+.4f}, {bs['ci95'][1]:+.4f}]; "
+                      f"share of resamples not better {100 * bs['share_not_better']:.1f}%")
+    for src, c in agg.get("segment_factor_vs_lidar", {}).items():
+        print(f"  segment factor vs LiDAR factor ({src}, {c['segments']} segments): "
+              f"median difference {100 * c['median_rel_diff']:+.1f}%, "
+              f"median |difference| {100 * c['median_abs_rel_diff']:.1f}%")
+    if "saturation" in agg:
+        _print_saturation(agg["saturation"])
+
     save_json(agg, out_dir / f"{scene['name']}_{args.camera}_aggregate.json")
 
 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+def process_frame(args, pipeline, scene, tokens, idx, out_dir, totals):
+    print(f"\n=== {scene['name']} | keyframe {idx} ===")
+    image, cam_token, meta = load_camera_frame(nusc, scene, tokens[idx], args.camera, idx)
+    f = Frame(idx, tokens[idx], cam_token, image, CameraModel.from_nusc(nusc, cam_token),
+              meta, f"{scene['name']}_{idx:03d}_{args.camera}", out_dir)
+
+    K = f.cam.K
+    h_fov = 2 * np.degrees(np.arctan2(f.cam.width / 2, K[0, 0]))
+    v_fov = 2 * np.degrees(np.arctan2(f.cam.height / 2, K[1, 1]))
+    print(f"Horizontal FOV: {h_fov:.1f} deg, vertical FOV: {v_fov:.1f} deg")
+
+    f.pred = pipeline(image)
+    f.results = compute_segment_depths(
+        f.pred["seg_map"], f.pred["segments_info"], pipeline.id2label, f.pred["closeness"],
+        erosion_px=args.erosion, min_pixels=args.min_pixels,
+        metric_depth=f.pred["metric_depth"], metric_valid=f.pred["metric_valid"])
+
+    if args.lidar != "off":
+        run_lidar(f)
+    if args.radar != "off" and f.results:
+        pts = load_radar_points(nusc, f.sample_token, cam_token, nsweeps=args.radar_sweeps,
+                                use_default_filters=not args.no_radar_filters)
+        if args.radar == "heuristic":
+            run_radar_heuristic(f, pts)
+        else:
+            run_radar_cost(args, f, pts, totals)
+
+    write_frame(args, f)
+    return {**f.meta, "n_segments": len(f.results),
+            "nearest": f.results[0]["label"] if f.results else None}
+
+
 def main():
     global nusc
     args = parse_args()
@@ -391,50 +716,48 @@ def main():
         list_scenes(nusc)
         return
 
-    try:
-        scene = resolve_scene(nusc, args.scene)
-        tokens = scene_sample_tokens(nusc, scene)
-        indices = parse_samples(args.samples, len(tokens))
-    except ValueError as e:
-        raise SystemExit(f"error: {e}")
+    if args.eval_assoc and args.eval_gt != "boxes" and not getattr(nusc, args.eval_gt, None):
+        raise SystemExit(f"error: nuScenes-{args.eval_gt} not found in {args.dataroot}")
 
-    print(f"Scene: {scene['name']} - {scene['description']}")
-    print(f"Processing {len(indices)} of {len(tokens)} keyframes ({args.camera})")
+    if args.all_scenes:
+        scenes = list(nusc.scene)
+        print(f"Running on all {len(scenes)} scenes.")
+    else:
+        try:
+            scenes = [resolve_scene(nusc, args.scene)]
+        except ValueError as e:
+            raise SystemExit(f"error: {e}")
 
     pipeline = build_pipeline(args)
-    out_dir = Path(args.out_dir) / scene["name"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    summary, totals = [], Totals()
+    base_out_dir = Path(args.out_dir)
+    base_out_dir.mkdir(parents=True, exist_ok=True)
 
-    for idx in indices:
-        print(f"\n=== {scene['name']} | keyframe {idx} ===")
-        image, cam_token, meta = load_camera_frame(nusc, scene, tokens[idx], args.camera, idx)
-        f = Frame(idx, tokens[idx], cam_token, image, CameraModel.from_nusc(nusc, cam_token),
-                  meta, f"{scene['name']}_{idx:03d}_{args.camera}", out_dir)
+    for scene in scenes:
+        print(f"\n{'=' * 60}\nScene: {scene['name']} - {scene['description']}\n{'=' * 60}")
+        tokens = scene_sample_tokens(nusc, scene)
+        try:
+            indices = parse_samples(args.samples, len(tokens))
+        except ValueError as e:
+            if not args.all_scenes:
+                raise SystemExit(f"error: {e}")
+            print(f"Skipping {scene['name']}: {e}")
+            continue
+        if not indices:
+            print(f"Skipping {scene['name']}: no keyframes selected.")
+            continue
 
-        f.pred = pipeline(image)
-        f.results = compute_segment_depths(
-            f.pred["seg_map"], f.pred["segments_info"], pipeline.id2label, f.pred["closeness"],
-            erosion_px=args.erosion, min_pixels=args.min_pixels,
-            metric_depth=f.pred["metric_depth"], metric_valid=f.pred["metric_valid"])
+        print(f"Processing {len(indices)} of {len(tokens)} keyframes ({args.camera})"
+              + (" - association overlay only" if args.assoc_only else ""))
+        out_dir = base_out_dir / scene["name"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        summary, totals = [], Totals()
 
-        if args.lidar != "off":
-            run_lidar(f)
-        if args.radar != "off" and f.results:
-            pts = load_radar_points(nusc, f.sample_token, cam_token, nsweeps=args.radar_sweeps,
-                                    use_default_filters=not args.no_radar_filters)
-            if args.radar == "heuristic":
-                run_radar_heuristic(f, pts)
-            else:
-                run_radar_cost(args, f, pts, totals)
+        for idx in indices:
+            summary.append(process_frame(args, pipeline, scene, tokens, idx, out_dir, totals))
 
-        write_frame(args, f)
-        summary.append({**f.meta, "n_segments": len(f.results),
-                        "nearest": f.results[0]["label"] if f.results else None})
-
-    if len(summary) > 1:
-        save_json(summary, out_dir / f"{scene['name']}_{args.camera}_summary.json")
-    write_aggregate(args, scene, len(indices), totals, out_dir)
+        if len(summary) > 1:
+            save_json(summary, out_dir / f"{scene['name']}_{args.camera}_summary.json")
+        write_aggregate(args, scene, len(indices), totals, out_dir)
 
 
 if __name__ == "__main__":

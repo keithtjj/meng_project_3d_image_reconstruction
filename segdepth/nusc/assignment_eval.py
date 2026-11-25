@@ -14,9 +14,10 @@ Only cost-matrix rows (in the image and within the range limits) are scored.
 
 Methods scored:
   naive           segment under the zero-elevation projection pixel
-  cost_matrix     stage 1 assignment at the association scale
+  cost_matrix     assignment at the association scale
   unscaled        assignment at scale_init (only when fit_scale is true)
-  at_depth_scale  re-assignment at the stage 2 depth scale (diagnostic)
+  seg_depth       re-assignment with the range tolerance used by segment_depth.py
+                  (only when seg_range_factor != 1)
 
 Functions: point_ground_truth, evaluate_assignment, summarise_counts,
            annotation_footprints
@@ -172,18 +173,36 @@ def _counts(A, gt, valid, obj_cols):
             "n_unmatched": int(np.sum(valid & (gt == GT_UNMATCHED)))}
 
 
-def evaluate_assignment(nusc, sample_token, cam_token, assoc, **kwargs):
+def evaluate_assignment(nusc, sample_token, cam_token, assoc, return_gt=False, **kwargs):
+    """Returns the report, or (report, gt, obj_cols) if return_gt."""
     gt, obj_cols, stats = point_ground_truth(nusc, sample_token, cam_token, assoc, **kwargs)
     methods = {"naive": assoc.naive_assignment(), "cost_matrix": assoc.A}
-    if assoc.cfg.fit_scale:
+    if assoc.cfg.fit_scale and getattr(assoc, "A_unscaled", None) is not None:
         methods["unscaled"] = assoc.A_unscaled
-    if assoc.A_at_depth_scale is not None:
-        methods["at_depth_scale"] = assoc.A_at_depth_scale
+    rf = float(getattr(assoc.cfg, "seg_range_factor", 1.0))
+    if rf != 1.0:                                   # assignment used for the dense depth
+        methods["seg_depth"] = assoc.assign_pixels(assoc.assoc_scale, rf)[0]
     flat = {}
     for name, A in methods.items():
         for key, val in _counts(A, gt, assoc.proj.valid, obj_cols).items():
             flat[f"{name}/{key}"] = val
-    return {**stats, "counts": flat, "metrics": summarise_counts(flat)}
+    report = {**stats, "counts": flat, "metrics": summarise_counts(flat)}
+    return (report, gt, obj_cols) if return_gt else report
+
+
+def assignment_status(A, gt, obj_cols, valid):
+    """Per point: correct / incorrect / unverified (assigned), missed (unassigned
+    but on a matched object), unassigned, or outside (not a cost-matrix row)."""
+    st = np.full(len(A), "outside", dtype=object)
+    st[valid] = "unassigned"
+    asg = valid & (A >= 0)
+    st[asg] = "unverified"
+    pos = asg & (gt >= 0)
+    st[pos & (A == gt)] = "correct"
+    st[pos & (A != gt)] = "incorrect"
+    st[asg & (gt == GT_BACKGROUND) & np.isin(A, obj_cols)] = "incorrect"
+    st[valid & (A < 0) & (gt >= 0)] = "missed"
+    return st
 
 
 def summarise_counts(counts):

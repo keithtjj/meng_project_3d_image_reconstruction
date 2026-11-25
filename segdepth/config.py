@@ -13,7 +13,8 @@ Contents:
     post-processing and to label segments as stuff or thing.
   * RADAR_IGNORE: classes that are never candidate segments for radar points.
   * EXTENT: approximate maximum length of 'thing' classes (used by evaluation).
-  * AssocConfig: settings for the range-azimuth cost-matrix radar association.
+  * AssocConfig: settings for the range-azimuth radar association and the
+    depth correction fitted from it.
 """
 
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ CITYSCAPES_STUFF = frozenset({
     "road", "sidewalk", "building", "wall", "fence", "pole",
     "traffic light", "traffic sign", "vegetation", "terrain", "sky",
 })
-RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain"})
+RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain", "vegetation"})
 
 EXTENT = {  # approximate maximum length (m) of 'thing' classes
     "car": 5.5, "truck": 12.0, "bus": 14.0, "train": 30.0,
@@ -49,7 +50,7 @@ EXTENT = {  # approximate maximum length (m) of 'thing' classes
 
 
 # --------------------------------------------------------------------------- #
-# Range-azimuth cost-matrix association
+# Range-azimuth cost-matrix association and depth correction
 # --------------------------------------------------------------------------- #
 @dataclass
 class AssocConfig:
@@ -70,24 +71,32 @@ class AssocConfig:
     #   tau_r = tau_abs + tau_rel * range (m); unassigned cost exp(null_gate)
     tau_abs: float = 1.0
     tau_rel: float = 0.05
-    tau_az_deg: float = 0.5
-    null_gate: float = 4.0
-    mode: str = "many_to_one"          # many_to_one | one_to_one (Hungarian, needs SciPy)
+    tau_az_deg: float = 1.0
+    null_gate: float = 5.0
+    mode: str = "pixel_one_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
     # Stage 1: association scale (fixed by default)
-    fit_scale: bool = False            # true: optimise the scale jointly with the assignment
+    fit_scale: bool = False            # true: optimise a single scale jointly with the assignment
     scale_init: float = 1.0            # association scale when fit_scale is false
-    scale_min: float = 0.3             # scale grid (joint fit, J(s) plot, registration)
+    scale_min: float = 0.3             # scale bounds (stage 1 grid and registration grid)
     scale_max: float = 3.0
-    scale_grid: int = 121
-    cost_curve: bool = True            # compute the J(s) diagnostic curve
-    # Stage 2: depth scale for the dense metric map
-    scale_method: str = "registration" # registration | median_ratio
-    scale_source: str = "consistent"   # median_ratio only: consistent | single | assigned
-    scale_gate_factor: float = 3.0     # range tolerance multiplied by this in stage 2
-    scale_min_points: int = 5
-    scale_min_margin: float = 0.0      # drop ambiguous points (margin in cost units)
-    scale_min_depth: float = 0.0       # radar range interval used for the scale (m)
-    scale_max_depth: float = 1000.0    # (depth_cutoff applies regardless)
+    scale_grid: int = 121              # stage 1 J(s) grid
+    cost_curve: bool = True            # compute the stage 1 J(s) diagnostic curve
+
+    # Dense depth from per-segment radar factors
+    seg_min_points: int = 1            # radar points a segment needs for its own factor
+    seg_range_factor: float = 1.0      # range tolerance multiplier of the assignment used
+                                       # (1 = stage 1 assignment; larger reduces gate truncation)
+    seg_fallback: str = "mean"         # mean | weighted | median: factor for segments without radar
+    seg_factor_min: float = 0.3        # per-point factors outside this interval are discarded
+    seg_factor_max: float = 3.0
+
+    seg_estimator: str = "ransac"      # median | ransac
+    seg_ransac_tol: float = 0.08       # inlier tolerance in log factor
+    seg_ransac_min_points: int = 3     # below this, the median is used
+    seg_ransac_min_inliers: int = 2
+    seg_ransac_min_share: float = 0.5  # consensus share needed for an own factor
+    seg_exclude_labels: frozenset = frozenset({"sky"})   # segments that get no depth
+
 
     @property
     def depth_cutoff(self):

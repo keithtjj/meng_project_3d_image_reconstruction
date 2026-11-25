@@ -1,41 +1,34 @@
 """
 radar_association.py
 --------------------
-Two-stage, shape-aware radar-to-segment association using Depth Anything V2
-metric depth. Radar points are compared with the 3D surface reconstructed from
-the metric depth map, in the radar's own polar coordinates (range, azimuth).
+Shape-aware radar-to-segment association using Depth Anything V2 metric depth.
+Dense metric depth is produced from this association by segment_depth.py
+(per-segment radar factors); this module no longer fits a depth correction.
 
 Geometry
-  Each candidate pixel k (eroded segment interior, valid metric depth d_k) is
+  Each candidate pixel k (eroded segment interior, predicted depth d_k) is
   back-projected and expressed in the frame of the radar sweep of point i:
-      P_k(s) = s * a_k - b_i,  a_k = d_k R_i^T K^-1 [u, v, 1]^T,  b_i = R_i^T t_i
-  (R_i, t_i: radar-to-camera transform of that sweep, including ego motion).
-  From P_k(s): slant range rho_k(s), azimuth th_k(s), elevation ph_k(s).
-  Pixels outside the vertical beam (|ph| > beam) are infeasible.
+      P_k = s * a_k - b_i,  a_k = d_k R_i^T K^-1 [u, v, 1]^T,  b_i = R_i^T t_i
+  with s the association scale. From P_k: slant range rho_k, azimuth th_k,
+  elevation ph_k. Pixels outside the vertical beam (|ph| > beam) are infeasible.
 
-Stage 1  Assignment on a cost matrix (m radar points x n segments + unassigned)
-      q_ij(s) = min_k  |r_i - rho_k(s)| / tau_r,i  +  |az_i - th_k(s)| / tau_az
-      C_ij(s) = exp(q_ij(s)),  unassigned cost exp(null_gate)
-  tau_r,i = tau_abs + tau_rel * r_i. The minimising pixel is the segment point:
-  the point of the segment's surface closest to the radar measurement.
-  Each point takes one option; segments may take many points (many_to_one) or
-  one (one_to_one, Hungarian). The scale s is fixed at scale_init unless
-  fit_scale is true (grid search, then golden-section refinement).
+Assignment on a cost matrix (m radar points x n segments + unassigned)
+      q_ij = min_k  |r_i - rho_k| / tau_r,i  +  |az_i - th_k| / tau_az
+      C_ij = exp(q_ij),  unassigned cost exp(null_gate)
+  at a single association scale (scale_init unless fit_scale).
+  Modes: many_to_one, one_to_one (Hungarian on segments), pixel_one_to_one
+  (Hungarian on pixels; segment derived from the pixel).
 
-Stage 2  Depth scale for the dense metric map (range tolerance x scale_gate_factor)
-  registration   s minimising F(s) = sum_i min(min_j q_ij(s), null_gate):
-                 truncated-L1 registration of the radar cloud to the surfaces.
-  median_ratio   median of exact per-pair scales (|s a - b| = r) over
-                 associated pairs filtered by scale_source.
-
-Range limits: radar points with range > max_range or camera depth > depth_cutoff
-are removed; saturated metric pixels are invalid.
+Per assigned point i with matched pixel k = k_match[i]:
+  pair_s[i] = factor at which the slant range of pixel k equals the radar range
+            = true / predicted camera depth at k (used by segment_depth.py).
 
 Contents
+  ratio_by_range
   project_radar               Radar points -> search windows and positions.
-  CostMatrixAssociator        Stage 1 (fit), stage 2 (estimate_depth_scale).
-  ratio_by_range, curve_minimum
-  render_association_figure   Image overlay, cost curves, range agreement.
+  CostMatrixAssociator        Association (fit), assign_pixels, tables.
+  render_association_overlay  Image overlay.
+  render_association_figure   Overlay, cost against scale, factors.
   render_bev                  Bird's-eye view in the camera frame.
 """
 
@@ -49,8 +42,7 @@ from ..utils import erode_mask
 
 NONE = -1
 RANGE_BINS = [(0, 10), (10, 20), (20, 40), (40, 80)]
-SCALE_SOURCES = ("consistent", "single", "assigned")
-SCALE_METHODS = ("registration", "median_ratio")
+MODES = ("many_to_one", "one_to_one", "pixel_one_to_one")
 
 
 # --------------------------------------------------------------------------- #
@@ -96,7 +88,7 @@ def _r(x, nd=2):
 
 
 def ratio_by_range(z, ratio, bins=RANGE_BINS, min_n=5):
-    """Median of ratio per range bin of z."""
+    """Median of ratio per bin of z."""
     z, ratio = np.asarray(z, float), np.asarray(ratio, float)
     out = {}
     for lo, hi in bins:
@@ -105,23 +97,6 @@ def ratio_by_range(z, ratio, bins=RANGE_BINS, min_n=5):
             out[f"{lo}-{hi} m"] = {"median": round(float(np.median(ratio[b])), 3),
                                    "n": int(b.sum())}
     return out
-
-
-def curve_minimum(grid, curve):
-    """Minimum of a curve on a log-spaced grid, refined by a parabola in log s."""
-    grid, curve = np.asarray(grid, float), np.asarray(curve, float)
-    k = int(np.argmin(curve))
-    if 0 < k < len(grid) - 1:
-        x, y = np.log(grid[k - 1:k + 2]), curve[k - 1:k + 2]
-        den = (x[0] - x[1]) * (x[0] - x[2]) * (x[1] - x[2])
-        A = (x[2] * (y[1] - y[0]) + x[1] * (y[0] - y[2]) + x[0] * (y[2] - y[1])) / den
-        B = (x[2] ** 2 * (y[0] - y[1]) + x[1] ** 2 * (y[2] - y[0])
-             + x[0] ** 2 * (y[1] - y[2])) / den
-        if A > 0:
-            xv = -B / (2 * A)
-            if x[0] <= xv <= x[2]:
-                return float(np.exp(xv))
-    return float(grid[k])
 
 
 # --------------------------------------------------------------------------- #
@@ -213,16 +188,12 @@ class CostMatrixAssociator:
             raise ValueError("tau_abs or tau_rel must be positive")
         if c.tau_az_deg <= 0:
             raise ValueError("tau_az_deg must be positive")
-        if c.mode not in ("many_to_one", "one_to_one"):
+        if c.mode not in MODES:
             raise ValueError(f"unknown mode {c.mode!r}")
         if not 0 < c.scale_min < c.scale_max:
             raise ValueError("need 0 < scale_min < scale_max")
-        if c.scale_source not in SCALE_SOURCES:
-            raise ValueError(f"unknown scale_source {c.scale_source!r}")
-        if c.scale_method not in SCALE_METHODS:
-            raise ValueError(f"unknown scale_method {c.scale_method!r}")
-        if c.scale_gate_factor < 1 or c.pixel_stride < 1:
-            raise ValueError("scale_gate_factor and pixel_stride must be >= 1")
+        if c.pixel_stride < 1:
+            raise ValueError("pixel_stride must be >= 1")
 
         self.pts, self.cam, self.seg_map, self.results = pts, cam, seg_map, results
 
@@ -261,18 +232,11 @@ class CostMatrixAssociator:
         self._build_pixels()
         self._cache = OrderedDict()
 
-        # Filled by fit() and estimate_depth_scale()
+        # Filled by fit()
         self.fitted = False
         self.assoc_scale = float(c.scale_init)
-        self.depth_scale = None
-        self.depth_scale_info = None
-        self.scale_curve = None
-        self.A_scale = None
-        self.A_at_depth_scale = None
-        self.scale_idx = np.zeros(0, dtype=int)
-        self.scale_Z = np.zeros(0)
-        self.scale_D = np.zeros(0)
-        self.scale_pair_s = np.zeros(0)
+        self.A_pixel = None                       # pixel per point after the last assign (pixel mode)
+        self.k_match = np.full(self.m, NONE)      # matched candidate pixel per point
 
     # ---------------- candidate pixels ---------------- #
     def _build_pixels(self):
@@ -309,45 +273,77 @@ class CostMatrixAssociator:
             pt, col, u, v, d, a = pt[order], col[order], u[order], v[order], d[order], a[order]
             key = pt * max(self.n, 1) + col
             starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+            p_start = np.flatnonzero(np.r_[True, pt[1:] != pt[:-1]])
         else:
-            pt = col = u = v = starts = np.zeros(0, dtype=int)
+            pt = col = u = v = starts = p_start = np.zeros(0, dtype=int)
             d, a = np.zeros(0), np.zeros((0, 3))
         self.px_pt, self.px_u, self.px_v, self.px_d, self.px_a = pt, u, v, d, a
+        self.px_col = col                                        # column index per candidate pixel
         self.px_b = b[pt]
         self.px_r = self.proj.range_m[pt]
         self.px_az = self.proj.az[pt]
         self.px_tau = self.tau_r[pt]
         self.g_start, self.g_pt, self.g_col = starts, pt[starts], col[starts]
         self.g_id = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(pt)]))
+        self.p_start = p_start
         self.n_cand = np.bincount(self.g_pt, minlength=self.m)
         self.has_cand = self.n_cand > 0
 
-    def _compute(self, s, rf=1.0):
-        """Log cost matrix Q (m, n) and segment-point pixel ARG (m, n) at scale s,
-        with the range tolerance multiplied by rf."""
-        key = (float(s), float(rf))
+    # ---------------- costs ---------------- #
+    def _q_pixels(self, s, rf):
+        """Cost q per candidate pixel at scale s, range tolerance multiplied by rf."""
+        a, b = self.px_a, self.px_b
+        px = s * a[:, 0] - b[:, 0]
+        py = s * a[:, 1] - b[:, 1]
+        pz = s * a[:, 2] - b[:, 2]
+        hor = np.hypot(px, py)
+        rho = np.hypot(hor, pz)
+        dth = np.abs(_wrap(np.arctan2(py, px) - self.px_az))
+        q = np.abs(rho - self.px_r) / (self.px_tau * rf) + dth / self.tau_az
+        q[np.abs(np.arctan2(pz, hor)) > self.beam] = np.inf
+        return q
+
+    def _cached(self, key, build):
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        Q = np.full((self.m, self.n), np.inf)
-        ARG = np.full((self.m, self.n), NONE)
-        if len(self.g_start):
-            P = s * self.px_a - self.px_b
-            hor = np.hypot(P[:, 0], P[:, 1])
-            rho = np.hypot(hor, P[:, 2])
-            dth = np.abs(_wrap(np.arctan2(P[:, 1], P[:, 0]) - self.px_az))
-            q = np.abs(rho - self.px_r) / (self.px_tau * rf) + dth / self.tau_az
-            q[np.abs(np.arctan2(P[:, 2], hor)) > self.beam] = np.inf
-            mins = np.minimum.reduceat(q, self.g_start)
-            idx = np.where(q == mins[self.g_id], np.arange(len(q)), len(q))
-            arg = np.minimum.reduceat(idx, self.g_start)
-            fin = np.isfinite(mins)
-            Q[self.g_pt[fin], self.g_col[fin]] = mins[fin]
-            ARG[self.g_pt[fin], self.g_col[fin]] = arg[fin]
-        self._cache[key] = (Q, ARG)
+        val = build()
+        self._cache[key] = val
         while len(self._cache) > 8:
             self._cache.popitem(last=False)
-        return Q, ARG
+        return val
+
+    def _compute(self, s, rf=1.0):
+        """Log cost matrix Q (m, n) and closest-pixel index ARG (m, n) at scale s."""
+        s, rf = float(s), float(rf)
+
+        def build():
+            Q = np.full((self.m, self.n), np.inf)
+            ARG = np.full((self.m, self.n), NONE)
+            if len(self.g_start):
+                q = self._q_pixels(s, rf)
+                mins = np.minimum.reduceat(q, self.g_start)
+                idx = np.where(q == mins[self.g_id], np.arange(len(q)), len(q))
+                arg = np.minimum.reduceat(idx, self.g_start)
+                fin = np.isfinite(mins)
+                Q[self.g_pt[fin], self.g_col[fin]] = mins[fin]
+                ARG[self.g_pt[fin], self.g_col[fin]] = arg[fin]
+            return Q, ARG
+
+        return self._cached(("seg", round(s, 9), rf), build)
+
+    def _compute_pixel_costs(self, s, rf=1.0):
+        """Log cost matrix Q (m, p) over all candidate pixels at scale s."""
+        s, rf = float(s), float(rf)
+
+        def build():
+            p = len(self.px_pt)
+            Q = np.full((self.m, p), np.inf)
+            if p:
+                Q[self.px_pt, np.arange(p)] = self._q_pixels(s, rf)  # each pixel belongs to one point
+            return Q
+
+        return self._cached(("pixel", round(s, 9), rf), build)
 
     def _pair_geometry(self, k, idx, s):
         """Range and azimuth residuals of radar points idx against pixels k at scale s."""
@@ -357,14 +353,15 @@ class CostMatrixAssociator:
         return self.proj.range_m[idx] - rho, dth, rho
 
     def _pair_scales(self, k, r):
-        """Scale at which the slant range of pixel k equals the radar range r."""
+        """Factor at which the slant range of pixel k equals the radar range r
+        (= true / predicted camera depth for that pair)."""
         a, b = self.px_a[k], self.px_b[k]
         aa, ab, bb = np.sum(a * a, 1), np.sum(a * b, 1), np.sum(b * b, 1)
         return (ab + np.sqrt(np.maximum(ab ** 2 - aa * (bb - r ** 2), 0.0))) / aa
 
     # ---------------- cost matrix and assignment ---------------- #
     def log_costs(self, s, range_factor=1.0):
-        """log C_ij(s); inf where segment j has no feasible pixel near point i."""
+        """log C_ij at scale s; inf where infeasible."""
         return self._compute(s, range_factor)[0]
 
     def cost_matrix(self, s=None, range_factor=1.0):
@@ -372,20 +369,43 @@ class CostMatrixAssociator:
         return np.exp(np.minimum(self.log_costs(s, range_factor), 700.0))
 
     def assign(self, s, gate=None, range_factor=1.0):
-        """Exact optimal assignment for a fixed scale. Returns (A, log cost per point)."""
+        """Exact optimal assignment at scale s. Returns (A_columns, log_cost_per_point).
+        In pixel_one_to_one mode the pixel per point is stored in self.A_pixel."""
         g = self.cfg.null_gate if gate is None else float(gate)
-        A = np.full(self.m, NONE)
-        x = np.full(self.m, g, dtype=float)
-        if self.m == 0 or self.n == 0:
+        if self.m == 0 or (self.n == 0 and self.cfg.mode != "pixel_one_to_one"):
+            self.A_pixel = np.full(self.m, NONE, dtype=int)
+            return np.full(self.m, NONE), np.full(self.m, g)
+
+        if self.cfg.mode == "pixel_one_to_one":
+            A, self.A_pixel, x = self._hungarian_pixels(self._compute_pixel_costs(s, range_factor), g)
             return A, x
+        self.A_pixel = None
         X = self.log_costs(s, range_factor)
         if self.cfg.mode == "one_to_one":
             return self._hungarian(X, g)
         j = np.argmin(X, axis=1)
         best = X[np.arange(self.m), j]
         take = best < g
-        A[take], x[take] = j[take], best[take]
-        return A, x
+        A = np.full(self.m, NONE)
+        xs = np.full(self.m, g, dtype=float)
+        A[take], xs[take] = j[take], best[take]
+        return A, xs
+
+    def _matched_pixels(self, A, s, rf=1.0):
+        """Matched candidate pixel per point for an assignment just made at (s, rf)."""
+        if self.cfg.mode == "pixel_one_to_one":
+            return self.A_pixel.copy()
+        ARG = self._compute(s, rf)[1]
+        return np.where(A != NONE, ARG[np.arange(self.m), np.maximum(A, 0)], NONE)
+
+    def assign_pixels(self, s, range_factor=1.0):
+        """(A_columns, matched pixel per point) at (s, range_factor), without
+        changing the stored association."""
+        saved = self.A_pixel
+        A, _ = self.assign(s, range_factor=range_factor)
+        K = self._matched_pixels(A, s, range_factor)
+        self.A_pixel = saved
+        return A, K
 
     def _hungarian(self, X, g):
         try:
@@ -405,23 +425,44 @@ class CostMatrixAssociator:
         x[rows[seg]] = X[rows[seg], cols[seg]]
         return A, x
 
+    def _hungarian_pixels(self, X, g):
+        """Hungarian assignment on the pixel cost matrix.
+        Returns (A_columns, A_pixels, log_cost_per_point)."""
+        try:
+            from scipy.optimize import linear_sum_assignment
+        except ImportError as e:
+            raise ImportError("mode='pixel_one_to_one' requires SciPy") from e
+        m, p = X.shape
+        big = float(m + 1)
+        C = np.where(X < g, np.exp(np.minimum(X - g, 0.0)), big)
+        dummy = np.full((m, m), big)
+        np.fill_diagonal(dummy, 1.0)
+        rows, cols = linear_sum_assignment(np.hstack([C, dummy]))
+        A_pixel = np.full(m, NONE, dtype=int)
+        A_seg = np.full(m, NONE, dtype=int)
+        logcost = np.full(m, g, dtype=float)
+        hit = cols < p
+        A_pixel[rows[hit]] = cols[hit]
+        A_seg[rows[hit]] = self.px_col[cols[hit]]
+        logcost[rows[hit]] = X[rows[hit], cols[hit]]
+        return A_seg, A_pixel, logcost
+
     def _logJ(self, x):
         return _logsumexp(x[self.proj.valid])
 
     def _margins(self, s, gate=None, range_factor=1.0):
         """Second-best minus best log cost per point (unassigned counts as an option)."""
         g = self.cfg.null_gate if gate is None else gate
-        X = self.log_costs(s, range_factor)
-        opts = np.hstack([X, np.full((self.m, 1), g)])
+        opts = np.hstack([self.log_costs(s, range_factor), np.full((self.m, 1), g)])
         two = np.sort(opts, axis=1)[:, :2]
         return two[:, 1] - two[:, 0]
 
-    # ---------------- stage 1: association ---------------- #
+    # ---------------- association ---------------- #
     def fit(self, verbose=True):
         c = self.cfg
         if not self.proj.valid.any():
             raise ValueError("no radar points within the image and range limits")
-        if self.n == 0:
+        if self.n == 0 and c.mode != "pixel_one_to_one":
             raise ValueError("no candidate segments")
 
         self.A_unscaled, _ = self.assign(c.scale_init)
@@ -442,37 +483,41 @@ class CostMatrixAssociator:
             s = float(c.scale_init)
 
         A, x = self.assign(s)
+        self.k_match = self._matched_pixels(A, s)
         self.assoc_scale, self.A, self.logcost_point, self.log_total = s, A, x, self._logJ(x)
         self.margin = self._margins(s)
-        self.ARG = self._compute(s)[1].copy()
+        self.ARG = self._compute(s)[1].copy()            # kept for compatibility
+        if c.mode == "pixel_one_to_one":
+            idx = np.flatnonzero(A != NONE)
+            self.ARG[idx, A[idx]] = self.k_match[idx]
 
-        # Residuals and segment-point ranges of the assignment
         self.res_r = np.full(self.m, np.nan)
         self.res_az = np.full(self.m, np.nan)
-        self.seg_range1 = np.full(self.m, np.nan)               # slant range at s = 1
-        self.pair_s = np.full(self.m, np.nan)
-        idx = np.flatnonzero(A != NONE)
+        self.pair_s = np.full(self.m, np.nan)            # per-point factor (true / predicted depth)
+        idx = np.flatnonzero((A != NONE) & (self.k_match != NONE))
         if len(idx):
-            k = self.ARG[idx, A[idx]]
+            k = self.k_match[idx]
             self.res_r[idx], self.res_az[idx], _ = self._pair_geometry(k, idx, s)
-            self.seg_range1[idx] = np.linalg.norm(self.px_a[k] - self.px_b[k], axis=1)
             self.pair_s[idx] = self._pair_scales(k, self.proj.range_m[idx])
         self.fitted = True
 
         out = self.summary()
         if verbose:
             kind = "fitted" if c.fit_scale else "fixed"
-            print(f"  stage 1: association scale {s:.3f} ({kind}); {out['n_assigned']}/"
+            print(f"  association scale {s:.3f} ({kind}); {out['n_assigned']}/"
                   f"{out['n_in_range']} in-range points assigned to {out['n_segments_used']} "
                   f"segments ({out['n_unassigned_rejected']} rejected, "
                   f"{out['n_unassigned_no_candidate']} without candidates, "
                   f"{out['n_beyond_range']} beyond {out['depth_cutoff_m']} m); median |dr| "
                   f"{out['median_abs_range_residual_m']} m, |daz| "
-                  f"{out['median_abs_azimuth_residual_deg']} deg; "
-                  f"{out['n_candidate_pixels']} candidate pixels")
+                  f"{out['median_abs_azimuth_residual_deg']} deg")
             if out["scale_at_bound"]:
                 print("  WARNING: association scale is at a search bound; widen scale_min / scale_max")
         return out
+
+    def run(self, verbose=True):
+        self.fit(verbose)
+        return self.summary()
 
     def naive_assignment(self):
         """Segment under the zero-elevation projection pixel (baseline)."""
@@ -492,101 +537,6 @@ class CostMatrixAssociator:
         out[un & p.valid & ~self.has_cand] = "no_candidate"
         out[un & p.valid & self.has_cand] = "rejected"
         return out
-
-    # ---------------- stage 2: depth scale ---------------- #
-    def _reg_cost(self, s, rf):
-        """Registration cost: sum over points of min(closest surface cost, null_gate)."""
-        rows = self.proj.valid & self.has_cand
-        if not rows.any():
-            return 0.0
-        best = np.min(self.log_costs(s, rf)[rows], axis=1)
-        return float(np.sum(np.minimum(best, self.cfg.null_gate)))
-
-    def _scale_selection(self, A_w, margin_w, source):
-        c, p = self.cfg, self.proj
-        sel = (A_w != NONE) & (p.range_m >= c.scale_min_depth) & (p.range_m <= c.scale_max_depth)
-        if c.scale_min_margin > 0:
-            sel &= margin_w >= c.scale_min_margin
-        if source == "consistent":
-            sel &= A_w == self.naive_assignment()
-        elif source == "single":
-            sel &= self.n_cand == 1
-        return np.flatnonzero(sel)
-
-    def estimate_depth_scale(self, verbose=True):
-        """Stage 2: depth scale for the dense metric map. Call after fit()."""
-        if not self.fitted:
-            raise RuntimeError("call fit() first")
-        c, p, rf, g = self.cfg, self.proj, self.cfg.scale_gate_factor, self.cfg.null_gate
-        info = {"method": c.scale_method, "range_tolerance_factor": rf}
-
-        if c.scale_method == "registration":
-            curve = np.array([self._reg_cost(s, rf) for s in self.grid_s])
-            k = int(np.argmin(curve))
-            f = lambda q: self._reg_cost(q, rf)
-            ds = _golden(f, self.grid_s[max(k - 1, 0)], self.grid_s[min(k + 1, len(curve) - 1)])
-            if f(ds) > curve[k]:
-                ds = float(self.grid_s[k])
-            self.scale_curve = curve
-            A_w, _ = self.assign(ds, range_factor=rf)
-            M_w = self._margins(ds, range_factor=rf)
-            ARG_w = self._compute(ds, rf)[1]
-            idx = self._scale_selection(A_w, M_w, "assigned")
-            src, s_ref = "registration_inliers", ds
-            if len(idx) < c.scale_min_points:
-                src, ds = "fallback", float(self.assoc_scale)
-            info["curve_depth"] = round(float(np.median(curve) - curve.min()), 3)
-        else:
-            s_ref = self.assoc_scale
-            A_w, _ = self.assign(s_ref, range_factor=rf)
-            M_w = self._margins(s_ref, range_factor=rf)
-            ARG_w = self._compute(s_ref, rf)[1]
-            info["points_by_source"] = {k: int(len(self._scale_selection(A_w, M_w, k)))
-                                        for k in SCALE_SOURCES}
-            order = [c.scale_source] + (["assigned"] if c.scale_source != "assigned" else [])
-            src, idx = "fallback", np.zeros(0, dtype=int)
-            for k in order:
-                ik = self._scale_selection(A_w, M_w, k)
-                if len(ik) >= c.scale_min_points:
-                    src, idx = k, ik
-                    break
-            ds = None
-
-        kpix = ARG_w[idx, A_w[idx]] if len(idx) else np.zeros(0, dtype=int)
-        r = p.range_m[idx]
-        pair_s = self._pair_scales(kpix, r) if len(idx) else np.zeros(0)
-        if ds is None:
-            ds = float(np.median(pair_s)) if src != "fallback" else float(self.assoc_scale)
-
-        info.update(source=src, n_points=int(len(idx)), scale=round(float(ds), 4))
-        if len(idx):
-            q1, q3 = np.percentile(pair_s, [25, 75])
-            G = g * self.tau_r[idx] * rf
-            info.update(pair_scale_iqr=[round(float(q1), 3), round(float(q3), 3)],
-                        min_reachable_ratio_median=round(float(np.median(s_ref * r / (r + G))), 3),
-                        ratio_by_range=ratio_by_range(r, pair_s, min_n=1))
-
-        self.depth_scale, self.depth_scale_info = float(ds), info
-        self.A_scale = A_w
-        self.scale_idx, self.scale_Z, self.scale_pair_s = idx, r, pair_s
-        self.scale_D = (np.linalg.norm(self.px_a[kpix] - self.px_b[kpix], axis=1)
-                        if len(idx) else np.zeros(0))
-        self.A_at_depth_scale, _ = self.assign(self.depth_scale)
-
-        if verbose:
-            msg = f"  stage 2: depth scale {ds:.3f} ({c.scale_method}, {src}, {len(idx)} points"
-            if "pair_scale_iqr" in info:
-                msg += (f", pair-scale IQR {info['pair_scale_iqr'][0]}-{info['pair_scale_iqr'][1]}"
-                        f", gate admits ratios down to ~{info['min_reachable_ratio_median']}")
-            print(msg + ")")
-            if src == "fallback":
-                print("  WARNING: too few points for a depth scale; using the association scale")
-        return info
-
-    def run(self, verbose=True):
-        self.fit(verbose)
-        self.estimate_depth_scale(verbose)
-        return self.summary()
 
     # ---------------- outputs ---------------- #
     def summary(self):
@@ -633,6 +583,7 @@ class CostMatrixAssociator:
             "median_abs_range_residual_m": med(np.abs(self.res_r[sel])),
             "median_abs_azimuth_residual_deg": med(np.rad2deg(np.abs(self.res_az[sel]))),
             "median_margin": med(self.margin[sel]),
+            "median_pair_factor": med(self.pair_s[sel]),
         }
         if self.grid_logJ is not None:
             near = self.grid_logJ <= self.grid_logJ.min() + np.log(1.05)
@@ -640,61 +591,64 @@ class CostMatrixAssociator:
                                           round(float(self.grid_s[near].max()), 4)]
         if c.fit_scale:
             out["unscaled_n_assigned"] = int(np.sum(self.A_unscaled != NONE))
-        if self.depth_scale_info is not None:
-            out["depth_scale"] = self.depth_scale_info
-            out["n_assigned_at_depth_scale"] = int(np.sum(self.A_at_depth_scale != NONE))
         return out
 
     def point_table(self):
-        p, A, s = self.proj, self.A, self.assoc_scale
+        p, A = self.proj, self.A
         reason = self.unassigned_reason()
-        in_scale = np.zeros(self.m, dtype=bool)
-        in_scale[self.scale_idx] = True
         rows = []
         for i in range(self.m):
-            j = A[i]
+            j, k = A[i], self.k_match[i]
             row = {"point": i, "channel": str(self.pts.channel[i]),
                    "range_m": _r(p.range_m[i]), "azimuth_deg": _r(np.rad2deg(p.az[i]), 3),
                    "camera_depth_m": _r(p.Z[i]),
                    "in_image": bool(p.in_image[i]), "in_range": bool(p.in_range[i]),
                    "n_candidates": int(self.n_cand[i]),
-                   "v_r_mps": _r(self.pts.v_r[i]), "rcs_dbsm": _r(self.pts.rcs[i], 1),
-                   "used_for_scale": bool(in_scale[i])}
-            if j != NONE:
-                k = self.ARG[i, j]
+                   "v_r_mps": _r(self.pts.v_r[i]), "rcs_dbsm": _r(self.pts.rcs[i], 1)}
+            if j == NONE:
+                row.update(assignment=reason[i], segment_id=None, label=None)
+            elif k == NONE:
+                row.update(assignment="segment", segment_id=int(self.ids[j]), label=self.labels[j])
+            else:
                 row.update(assignment="segment", segment_id=int(self.ids[j]),
                            label=self.labels[j],
                            segment_range_m=_r(p.range_m[i] - self.res_r[i]),
-                           segment_depth_m=_r(s * self.px_d[k]),
+                           segment_depth_pred_m=_r(self.px_d[k]),
                            residual_range_m=_r(self.res_r[i]),
                            residual_azimuth_deg=_r(np.rad2deg(self.res_az[i]), 3),
                            pair_scale=_r(self.pair_s[i], 3),
                            cost=_r(np.exp(min(self.logcost_point[i], 700.0)), 3),
                            margin=_r(self.margin[i], 3),
                            pixel_uv=[int(self.px_u[k]), int(self.px_v[k])])
-            else:
-                row.update(assignment=reason[i], segment_id=None, label=None)
             rows.append(row)
         return rows
 
-    def annotate_results(self, moving_thresh=0.5):
-        """Per-segment radar statistics (in place), using the depth scale when available."""
-        ds = self.depth_scale if self.depth_scale is not None else self.assoc_scale
+    def annotate_results(self, moving_thresh=0.5, factor_of=None, fallback=None):
+        """Per-segment radar statistics (in place). Segment depths are scaled with
+        factor_of[segment_id] (per-segment radar factors), else fallback, else the
+        association scale. radar_median_m: radar camera depth along the matched
+        pixel rays; radar_metric_m: predicted depth at those pixels."""
+        factor_of = factor_of or {}
+        fb = self.assoc_scale if fallback is None else float(fallback)
         col_of = {int(sid): j for j, sid in enumerate(self.ids)}
         for r in self.results:
+            sid = int(r["segment_id"])
+            fac = factor_of.get(sid, fb)
             if r.get("metric_median_m") is not None:
-                r["metric_scaled_m"] = round(r["metric_median_m"] * ds, 2)
-            j = col_of.get(int(r["segment_id"]))
-            idx = np.flatnonzero(self.A == j) if j is not None else np.zeros(0, dtype=int)
+                r["metric_scaled_m"] = round(float(r["metric_median_m"]) * fac, 2)
+            j = col_of.get(sid)
+            idx = np.flatnonzero((self.A == j) & (self.k_match != NONE)) if j is not None \
+                else np.zeros(0, dtype=int)
             r["radar_points"] = int(len(idx))
-            if len(idx) == 0:
-                r.update(radar_median_m=None, radar_seg_depth_m=None, radar_speed_mps=None,
-                         radar_rcs_dbsm=None, radar_moving=None)
+            if not len(idx):
+                r.update(radar_median_m=None, radar_metric_m=None, radar_seg_depth_m=None,
+                         radar_speed_mps=None, radar_rcs_dbsm=None, radar_moving=None)
                 continue
-            k = self.ARG[idx, j]
+            dk = self.px_d[self.k_match[idx]]
             speed = float(np.median(np.abs(self.pts.v_r[idx])))
-            r.update(radar_median_m=round(float(np.median(self.proj.Z[idx])), 2),
-                     radar_seg_depth_m=round(float(np.median(ds * self.px_d[k])), 2),
+            r.update(radar_median_m=round(float(np.median(self.pair_s[idx] * dk)), 2),
+                     radar_metric_m=round(float(np.median(dk)), 2),
+                     radar_seg_depth_m=round(float(np.median(dk)) * fac, 2),
                      radar_speed_mps=round(speed, 2),
                      radar_rcs_dbsm=round(float(np.median(self.pts.rcs[idx])), 1),
                      radar_moving=bool(speed > moving_thresh))
@@ -722,26 +676,23 @@ def _segment_colours(*assignments):
     return used, {j: cmap(_PALETTE[k % len(_PALETTE)]) for k, j in enumerate(used)}
 
 
-def render_association_figure(image, assoc, out_path, lidar_scale=None, max_depth=80.0):
-    """Top: image with radar beam columns, segment points (circles) and their
-    azimuth offset (horizontal line), unassigned points. Bottom left: cost curves
-    against scale. Bottom right: radar range against segment-point range."""
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
+def _column_factors(assoc, seg_depth=None):
+    """Depth factor per candidate column and a description."""
+    if seg_depth is None:
+        return np.full(assoc.n, assoc.assoc_scale), f"association scale {assoc.assoc_scale:.3f}"
+    fac = np.array([seg_depth.factor_of.get(int(sid), seg_depth.fallback_factor)
+                    for sid in assoc.ids], dtype=float)
+    return fac, f"per-segment radar factors (fallback {seg_depth.fallback_factor:.3f})"
+
+
+def _draw_overlay(ax, assoc, image, colour, status=None):
+    """Image with radar beam columns, segment points, azimuth offsets and
+    unassigned points. status (optional, per point) marks incorrect assignments."""
     from matplotlib.lines import Line2D
 
-    p, A, s, ds = assoc.proj, assoc.A, assoc.assoc_scale, assoc.depth_scale
+    p, A, K = assoc.proj, assoc.A, assoc.k_match
     W, H = assoc.cam.width, assoc.cam.height
-    _, colour = _segment_colours(A, assoc.A_scale)
     reason = assoc.unassigned_reason()
-    sm = assoc.summary()
-
-    fig = Figure(figsize=(18, 11), layout="constrained")
-    FigureCanvasAgg(fig)
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.4, 1])
-
-    # Image overlay
-    ax = fig.add_subplot(gs[0, :])
     ax.imshow(image)
     for i in np.flatnonzero(p.in_image):
         um, vm = p.u_mid[i], 0.5 * (p.v_lo[i] + p.v_hi[i])
@@ -751,96 +702,164 @@ def render_association_figure(image, assoc, out_path, lidar_scale=None, max_dept
             ax.plot(um, vm, "+", color="orange", ms=5, mew=1.2)
         elif reason[i] == "beyond_range":
             ax.plot(um, vm, "D", mfc="none", mec="0.6", ms=4, mew=1)
-        elif A[i] != NONE:
-            j = A[i]
-            k = assoc.ARG[i, j]
+        elif A[i] != NONE and K[i] != NONE:
+            j, k = A[i], K[i]
             u, v = assoc.px_u[k], assoc.px_v[k]
             ax.plot([um, um], [p.v_lo[i], p.v_hi[i]], color=colour[j], lw=0.5, alpha=0.4)
             ax.plot([um, u], [v, v], color=colour[j], lw=1.0)
             ax.plot(u, v, "o", mfc="none", mec=colour[j], ms=6, mew=1.5)
+            if status is not None and status[i] == "incorrect":
+                ax.plot(u, v, "s", mfc="none", mec="magenta", ms=12, mew=1.6)
     for j in np.unique(A[A != NONE]):
-        idx = np.flatnonzero(A == j)
-        k = assoc.ARG[idx, j]
+        idx = np.flatnonzero((A == j) & (K != NONE))
+        if not len(idx):
+            continue
+        k = K[idx]
         ax.text(np.median(assoc.px_u[k]), np.median(assoc.px_v[k]) - 12,
                 f"{assoc.labels[j]} ({assoc.ids[j]}): {len(idx)}", fontsize=7, color="white",
                 ha="center", clip_on=True,
                 bbox=dict(facecolor=colour[int(j)], alpha=0.7, lw=0, pad=1.5))
-    ax.legend(handles=[
+    handles = [
         Line2D([], [], marker="o", ls="none", mfc="none", mec="w", label="segment point (closest surface pixel)"),
         Line2D([], [], color="w", label="azimuth offset to radar column"),
         Line2D([], [], marker="x", ls="none", color="red", label="rejected: cost above gate"),
         Line2D([], [], marker="+", ls="none", color="orange", label="no candidate segment"),
         Line2D([], [], marker="D", ls="none", mfc="none", mec="0.6",
                label=f"beyond {assoc.cfg.depth_cutoff:.0f} m (excluded)"),
-    ], loc="lower right", fontsize=8, framealpha=0.6)
+    ]
+    if status is not None:
+        handles.append(Line2D([], [], marker="s", ls="none", mfc="none", mec="magenta",
+                              label="incorrect vs annotations"))
+    ax.legend(handles=handles, loc="lower right", fontsize=8, framealpha=0.6)
     ax.set_xlim(0, W)
     ax.set_ylim(H, 0)
     ax.axis("off")
-    title = (f"Stage 1: {sm['n_assigned']} assigned, {sm['n_unassigned_rejected']} rejected, "
-             f"{sm['n_unassigned_no_candidate']} without candidates, association scale {s:.3f}")
-    if ds is not None:
-        title += f"  |  stage 2 depth scale {ds:.3f}"
-    ax.set_title(title)
 
-    # Cost curves
+
+def _assoc_title(sm, s):
+    return (f"Association: {sm['n_assigned']}/{sm['n_in_range']} in-range points assigned "
+            f"to {sm['n_segments_used']} segments, {sm['n_unassigned_rejected']} rejected, "
+            f"{sm['n_unassigned_no_candidate']} without candidates, scale {s:.3f} "
+            f"(median |dr| {sm['median_abs_range_residual_m']} m, "
+            f"|daz| {sm['median_abs_azimuth_residual_deg']} deg)")
+
+
+def render_association_overlay(image, assoc, out_path, status=None):
+    """Image overlay only."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(16, 9.5), layout="constrained")
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot()
+    _, colour = _segment_colours(assoc.A)
+    _draw_overlay(ax, assoc, image, colour, status)
+    ax.set_title(_assoc_title(assoc.summary(), assoc.assoc_scale))
+    fig.savefig(out_path, dpi=120)
+    print(f"Saved: {out_path}")
+
+
+def render_association_figure(image, assoc, out_path, seg_depth=None, lidar_scale=None,
+                              max_depth=80.0, status=None):
+    """Top: image overlay. Bottom: association cost against scale, radar-derived
+    against predicted depth, per-point factors by segment (with segment factors
+    and fallback if seg_depth is given)."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    A, K, s = assoc.A, assoc.k_match, assoc.assoc_scale
+    _, colour = _segment_colours(A)
+
+    fig = Figure(figsize=(20, 12), layout="constrained")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(2, 3, height_ratios=[1.4, 1])
+
+    ax = fig.add_subplot(gs[0, :])
+    _draw_overlay(ax, assoc, image, colour, status)
+    ax.set_title(_assoc_title(assoc.summary(), s))
+
+    idx = np.flatnonzero((A != NONE) & (K != NONE) & np.isfinite(assoc.pair_s))
+    D = assoc.px_d[K[idx]]
+    f = assoc.pair_s[idx]
+    cols = [colour[int(j)] for j in A[idx]]
+    if seg_depth is not None and getattr(seg_depth, "global_factor", None) is not None:
+        g_fac = seg_depth.global_factor
+    else:
+        g_fac = float(np.median(f)) if len(f) else None
+
+    # Association cost against scale
     ax = fig.add_subplot(gs[1, 0])
     if assoc.grid_logJ is not None:
-        ax.plot(assoc.grid_s, assoc.grid_logJ, color="k", lw=1, label="stage 1 log J(s)")
-    ax.set_ylabel("log total cost  log J(s)")
-    if assoc.scale_curve is not None:
-        ax2 = ax.twinx()
-        ax2.plot(assoc.grid_s, assoc.scale_curve, color="tab:purple", lw=1, alpha=0.8)
-        ax2.set_ylabel("registration cost F(s)", color="tab:purple")
-    ax.axvline(s, color="tab:red",
-               label=f"association s = {s:.3f} ({'fitted' if assoc.cfg.fit_scale else 'fixed'})")
-    if ds is not None:
-        ax.axvline(ds, color="tab:purple", ls="-.", label=f"depth scale = {ds:.3f}")
-    if lidar_scale is not None:
-        ax.axvline(lidar_scale, color="tab:green", ls="--", label=f"LiDAR s = {lidar_scale:.3f}")
-    ax.set_xscale("log")
-    ax.set_xlabel("scale factor s")
-    ax.legend(fontsize=8, loc="upper right")
-    ax.set_title("Cost against scale (black: assignment, purple: registration)")
+        ax.plot(assoc.grid_s, assoc.grid_logJ, color="k", lw=1)
+        ax.set_xscale("log")
+        ax.axvline(s, color="tab:red", label=f"association s = {s:.3f}")
+        if g_fac is not None:
+            ax.axvline(g_fac, color="tab:purple", ls="-.", label=f"median pair factor = {g_fac:.3f}")
+        if lidar_scale is not None:
+            ax.axvline(lidar_scale, color="tab:green", ls="--", label=f"LiDAR scale = {lidar_scale:.3f}")
+        ax.set_xlabel("scale factor s")
+        ax.set_ylabel("log J(s)")
+        ax.legend(fontsize=8)
+    else:
+        ax.text(0.5, 0.5, "cost curve not computed\n(set cost_curve or fit_scale)",
+                ha="center", va="center", transform=ax.transAxes)
+        ax.axis("off")
+    ax.set_title("Association cost against scale")
 
-    # Range agreement
+    # Radar-derived against predicted depth
     ax = fig.add_subplot(gs[1, 1])
-    sel = np.flatnonzero(A != NONE)
-    if len(sel):
-        ax.scatter(p.range_m[sel], assoc.seg_range1[sel], s=14, facecolors="none",
-                   edgecolors="0.55", lw=0.7, label="stage 1 assigned")
-    if len(assoc.scale_idx) and assoc.A_scale is not None:
-        js = assoc.A_scale[assoc.scale_idx]
-        ax.scatter(assoc.scale_Z, assoc.scale_D, s=16, c=[colour.get(int(j), "0.3") for j in js],
-                   edgecolors="k", lw=0.4, label="used for depth scale")
-    rr = np.array([0.0, max_depth])
-    ax.plot(rr, rr, "k--", lw=1, label="s = 1")
-    if ds is not None:
-        ax.plot(rr, rr / ds, color="tab:purple", lw=1.2, label=f"s = {ds:.3f} (depth scale)")
+    if len(idx):
+        ax.scatter(D, f * D, s=16, c=cols, edgecolors="k", lw=0.4, label="assigned pairs")
+    dd = np.linspace(0.5, max_depth, 200)
+    ax.plot(dd, dd, "k--", lw=1, label="z = D")
+    if g_fac is not None:
+        ax.plot(dd, g_fac * dd, color="tab:purple", lw=1.4, label=f"global factor {g_fac:.3f}")
     if lidar_scale is not None:
-        ax.plot(rr, rr / lidar_scale, color="tab:green", ls="--", lw=1.2,
-                label=f"s = {lidar_scale:.3f} (LiDAR)")
+        ax.plot(dd, lidar_scale * dd, color="tab:green", ls="--", lw=1.2,
+                label=f"LiDAR scale {lidar_scale:.3f}")
     ax.set_xlim(0, max_depth)
     ax.set_ylim(0, max_depth)
     ax.set_aspect("equal")
-    ax.set_xlabel("radar range r (m)")
-    ax.set_ylabel("segment-point slant range at s = 1 (m)")
-    ax.legend(fontsize=8)
-    ax.set_title("Range agreement: points along a line support scale s")
+    ax.set_xlabel("predicted metric depth D at matched pixel (m)")
+    ax.set_ylabel("radar-derived camera depth (m)")
+    ax.legend(fontsize=7)
+    ax.set_title("Radar against predicted depth")
+
+    # Per-point factors by segment
+    ax = fig.add_subplot(gs[1, 2])
+    segs = sorted({int(j) for j in A[idx]})
+    rng = np.random.default_rng(0)
+    for x, j in enumerate(segs):
+        fj = f[A[idx] == j]
+        ax.scatter(x + rng.uniform(-0.15, 0.15, len(fj)), fj, s=16, color=colour[j],
+                   edgecolors="k", lw=0.3)
+        sid = int(assoc.ids[j])
+        if seg_depth is not None and sid in seg_depth.factor_of:
+            ax.plot([x - 0.3, x + 0.3], [seg_depth.factor_of[sid]] * 2, color="k", lw=2)
+    ax.set_xticks(range(len(segs)))
+    ax.set_xticklabels([f"{assoc.labels[j]} ({assoc.ids[j]})" for j in segs],
+                       rotation=60, ha="right", fontsize=7)
+    ax.axhline(1.0, color="0.7", lw=0.8)
+    if seg_depth is not None:
+        ax.axhline(seg_depth.fallback_factor, color="0.4", ls="--",
+                   label=f"fallback {seg_depth.fallback_factor:.3f} ({seg_depth.fallback_method})")
+        ax.legend(fontsize=8)
+    ax.set_ylabel("per-point factor (true / predicted depth)")
+    ax.set_title("Per-point factors (bars: segment factors)")
 
     fig.savefig(out_path, dpi=120)
     print(f"Saved: {out_path}")
 
 
 def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
-               which="depth", max_seg_pixels=3000, seed=0):
+               seg_depth=None, max_seg_pixels=3000, seed=0):
     """Top-down view in the camera frame (X right, Z forward).
 
-    which = "depth" draws geometry with the stage 2 depth scale, "assoc" with the
-    association scale. Layers: LiDAR (grey), annotation footprints (dashed),
-    segment surfaces back-projected with s*d (haze), radar points (filled circles)
-    with their azimuth tolerance arcs (+/- tau_az), segment points (hollow squares)
-    joined to their radar point (range and azimuth residual), unassigned and
-    excluded points.
+    Segment surfaces and segment points are scaled with the per-segment radar
+    factors if seg_depth is given, otherwise with the association scale. Layers:
+    LiDAR (grey), annotation footprints (dashed), segment surfaces (haze), radar
+    points (filled circles) with azimuth tolerance arcs, segment points (hollow
+    squares) joined to their radar point, unassigned and excluded points.
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.collections import LineCollection
@@ -848,15 +867,12 @@ def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
     from matplotlib.lines import Line2D
     from matplotlib.patches import Circle, Polygon
 
-    p, A, cam = assoc.proj, assoc.A, assoc.cam
-    if which == "depth" and assoc.depth_scale is not None:
-        s, s_name = assoc.depth_scale, "depth scale"
-    else:
-        s, s_name = assoc.assoc_scale, "association scale"
+    p, A, K, cam = assoc.proj, assoc.A, assoc.k_match, assoc.cam
+    fac_col, s_name = _column_factors(assoc, seg_depth)
     fx, cx, W = cam.K[0, 0], cam.K[0, 2], cam.width
     k_left, k_right = -cx / fx, (W - cx) / fx
     half_w = max(abs(k_left), abs(k_right)) * max_range + 3.0
-    used, colour = _segment_colours(A)
+    used, colour = _segment_colours(np.arange(assoc.n))
     reason = assoc.unassigned_reason()
     rng = np.random.default_rng(seed)
 
@@ -894,7 +910,7 @@ def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
         if len(rows) > max_seg_pixels:
             keep = rng.choice(len(rows), max_seg_pixels, replace=False)
             rows, cols = rows[keep], cols[keep]
-        d = s * assoc.depth_core[rows, cols]
+        d = fac_col[j] * assoc.depth_core[rows, cols]
         ax.scatter((cols - cx) * d / fx, d, s=1.5, color=colour[j], alpha=0.15, lw=0, zorder=2)
 
     out = ~p.in_image & np.isfinite(p.X) & np.isfinite(p.Z)
@@ -902,7 +918,6 @@ def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
     far = reason == "beyond_range"
     ax.scatter(p.X[far], p.Z[far], marker="D", facecolors="none", edgecolors="0.6", s=18, zorder=3)
 
-    # Azimuth tolerance arcs (+/- tau_az at the measured range)
     arc_idx = np.flatnonzero(p.valid & ((A != NONE) | (reason == "rejected")))
     if len(arc_idx):
         arcs = [assoc.azimuth_arc(i, assoc.tau_az) for i in arc_idx]
@@ -912,26 +927,22 @@ def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
         sel = reason == key
         ax.scatter(p.X[sel], p.Z[sel], marker=mk, color=col, s=30, lw=1.3, zorder=5)
 
-    idx = np.flatnonzero(A != NONE)
+    idx = np.flatnonzero((A != NONE) & (K != NONE))
     if len(idx):
-        j = A[idx]
-        k = assoc._compute(s)[1][idx, j]
-        k = np.where(k >= 0, k, assoc.ARG[idx, j])               # infeasible at s: stage 1 pixel
-        d = s * assoc.px_d[k]
+        j, k = A[idx], K[idx]
+        d = fac_col[j] * assoc.px_d[k]
         xs = (assoc.px_u[k] - cx) * d / fx
         cols = [colour[int(q)] for q in j]
         segs = np.stack([np.c_[p.X[idx], p.Z[idx]], np.c_[xs, d]], axis=1)
         ax.add_collection(LineCollection(segs, colors=cols, lw=1.0, zorder=4))
         ax.scatter(xs, d, marker="s", facecolors="none", edgecolors=cols, s=22, lw=1.2, zorder=5)
         ax.scatter(p.X[idx], p.Z[idx], marker="o", c=cols, edgecolors="k", lw=0.4, s=28, zorder=6)
-        for jj in used:
+        for jj in np.unique(j):
             kk = idx[j == jj]
-            if not len(kk):
-                continue
             ax.text(np.median(p.X[kk]), np.median(p.Z[kk]) + 1.2,
                     f"{assoc.labels[jj]} ({assoc.ids[jj]}): {len(kk)}", fontsize=7,
                     color="white", ha="center", clip_on=True, zorder=8,
-                    bbox=dict(facecolor=colour[jj], alpha=0.75, lw=0, pad=1.2))
+                    bbox=dict(facecolor=colour[int(jj)], alpha=0.75, lw=0, pad=1.2))
 
     handles = [
         Line2D([], [], marker="o", ls="none", mfc="tab:blue", mec="k", label="radar point (assigned)"),
@@ -949,9 +960,8 @@ def render_bev(assoc, out_path, lidar_uvz=None, boxes=None, max_range=60.0,
     ax.legend(handles=handles, loc="upper left", fontsize=8, framealpha=0.85)
 
     sm = assoc.summary()
-    ax.set_title(f"Bird's-eye view (camera frame), surfaces drawn with {s_name} {s:.3f}: "
-                 f"{sm['n_assigned']} assigned, {sm['n_unassigned_rejected']} rejected, "
-                 f"{sm['n_unassigned_no_candidate']} without candidates")
+    ax.set_title(f"Bird's-eye view (camera frame), surfaces with {s_name}: "
+                 f"{sm['n_assigned']} assigned, {sm['n_unassigned_rejected']} rejected")
     ax.set_xlim(-half_w, half_w)
     ax.set_ylim(-3, max_range)
     ax.set_aspect("equal")
