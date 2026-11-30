@@ -59,7 +59,8 @@ class AssocConfig:
     window_margin_px: int = 3          # extra pixels around the projected search window
     pixel_stride: int = 3              # candidate pixels sampled every k rows and columns
     min_range: float = 1.0             # minimum camera depth of a radar point (m)
-    # Range limits (points beyond them are removed before the cost matrix)
+    # Nominal sensor/model range limits (retained for reporting/config compatibility;
+    # dense estimation also uses points beyond these limits)
     max_range: float = RADAR_MAX_RANGE
     metric_max_depth: float = METRIC_MAX_DEPTH
     depth_saturation: float = METRIC_SATURATION
@@ -73,7 +74,7 @@ class AssocConfig:
     tau_rel: float = 0.05
     tau_az_deg: float = 1.0
     null_gate: float = 5.0
-    mode: str = "pixel_one_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
+    mode: str = "many_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
     # Stage 1: association scale (fixed by default)
     fit_scale: bool = False            # true: optimise a single scale jointly with the assignment
     scale_init: float = 1.0            # association scale when fit_scale is false
@@ -100,5 +101,6 @@ class AssocConfig:
 
     @property
     def depth_cutoff(self):
-        """Largest usable depth (m): radar points and metric pixels beyond it are excluded."""
+        """Legacy nominal metric depth cutoff (m).  Dense estimation includes
+        finite positive points beyond this cutoff."""
         return self.metric_max_depth * self.depth_saturation

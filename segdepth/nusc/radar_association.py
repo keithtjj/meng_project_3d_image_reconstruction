@@ -117,7 +117,7 @@ class RadarProjection:
     az: np.ndarray        # (m,) azimuth in the radar frame (rad)
     xy_ego: np.ndarray    # (m, 2) zero-elevation position, ego frame at camera time
     in_image: np.ndarray  # (m,) search window overlaps the image
-    in_range: np.ndarray  # (m,) range <= max_range and camera depth <= depth_cutoff
+    in_range: np.ndarray  # (m,) point can be used by the dense estimator
     valid: np.ndarray     # (m,) in_image & in_range: rows of the cost matrix
 
 
@@ -159,7 +159,10 @@ def project_radar(pts, cam, cfg):
         v_lo, v_hi = np.fmin.reduce(v, axis=1) - mg, np.fmax.reduce(v, axis=1) + mg
         in_image = (np.isfinite(u_lo) & np.isfinite(v_lo) & (Z0 > cfg.min_range)
                     & (u_hi >= 0) & (u_lo <= W - 1) & (v_hi >= 0) & (v_lo <= H - 1))
-        in_range = (r <= cfg.max_range) & (Z0 <= cfg.depth_cutoff)
+        # Keep radar points outside the nominal model/sensor range.  Saturated
+        # metric depths are still usable as calibrated inputs; limiting rows
+        # here would discard exactly the far points needed for dense estimation.
+        in_range = in_image & (Z0 > cfg.min_range)
         uv0 = (in_image & np.isfinite(u[:, 0]) & np.isfinite(v[:, 0])
                & (u[:, 0] >= 0) & (u[:, 0] < W) & (v[:, 0] >= 0) & (v[:, 0] < H))
 
@@ -197,11 +200,10 @@ class CostMatrixAssociator:
 
         self.pts, self.cam, self.seg_map, self.results = pts, cam, seg_map, results
 
-        # Metric depth: drop invalid and saturated pixels
+        # Metric depth: keep finite positive values, including saturated/far
+        # model outputs, so radar calibration can cover the full image range.
         depth = np.asarray(metric_depth, dtype=np.float32)
-        ok = np.isfinite(depth) & (depth > 0) & (depth < c.depth_cutoff)
-        if metric_valid is not None:
-            ok &= np.asarray(metric_valid, dtype=bool)
+        ok = np.isfinite(depth) & (depth > 0)
         self.depth = np.where(ok, depth, np.nan).astype(np.float32)
 
         # Candidate segments (columns)
@@ -528,7 +530,7 @@ class CostMatrixAssociator:
         return A
 
     def unassigned_reason(self):
-        """Per point: assigned, outside_image, beyond_range, no_candidate or rejected."""
+        """Per point: assigned, outside_image, no_candidate or rejected."""
         p = self.proj
         out = np.full(self.m, "assigned", dtype=object)
         un = self.A == NONE

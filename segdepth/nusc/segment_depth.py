@@ -105,6 +105,7 @@ def segment_dense_depth(assoc, metric_depth, metric_valid=None, cfg=None,
     """Steps 1-3: per-segment factors from radar, average factor elsewhere.
 
     Pixels belonging to excluded labels are removed from the dense estimate.
+    Finite positive metric values beyond the nominal range remain usable.
     """
     c = cfg or assoc.cfg
     if c.seg_fallback not in FALLBACKS:
@@ -112,8 +113,6 @@ def segment_dense_depth(assoc, metric_depth, metric_valid=None, cfg=None,
     seg_map = np.asarray(assoc.seg_map)
     md = np.asarray(metric_depth, dtype=float)
     ok = np.isfinite(md) & (md > 0)
-    if metric_valid is not None:
-        ok &= np.asarray(metric_valid, dtype=bool)
 
     excluded = {str(label).lower() for label in exclude_labels}
     excluded_ids = {
@@ -302,7 +301,7 @@ def render_segment_depth(image, assoc, sd, out_path, lidar_uvz=None, max_depth=8
                         fontsize=7, color="white", ha="center", clip_on=True,
                         bbox=dict(facecolor="k", alpha=0.5, lw=0, pad=1))
     ax_fac.set_title(f"Segment factors: {len(sd.factor_of)} from radar, "
-                     f"grey = fallback {sd.fallback_factor:.3f} ({sd.fallback_method})")
+                     f"green = fallback {sd.fallback_factor:.3f} ({sd.fallback_method})")
     ax_fac.axis("off")
 
     # Base and calibrated depth

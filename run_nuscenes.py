@@ -59,11 +59,14 @@ from segdepth.nusc.segment_depth import (SOURCE_FALLBACK, SOURCE_OWN,
 from segdepth.nusc.sensors import CameraModel, load_radar_points
 from segdepth.reporting import print_table, save_json, save_results
 from segdepth.visualisation import render_labeled_depth_image
+from segdepth.segment_split import split_segments
 
 DENSE_EVAL_MAX_DEPTH = 80.0     # metric outdoor model range
 BIN_NAMES = [f"{lo}-{hi} m" for lo, hi in RANGE_BINS]
 
 nusc = None
+split_method = "depth"  # "off" | "components" | "depth" (split by depth edges) | "bands"
+split_labels = ["building, pole, traffic light, traffic sign"]  # labels to split
 
 
 # --------------------------------------------------------------------------- #
@@ -436,7 +439,8 @@ def run_dense_depth(args, f, assoc, sd, totals):
     f.meta["dense_depth"] = sm
 
     out_png = f.out_dir / f"{f.stem}_dense_depth.png"
-    md = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(float)  # base depth
+    # md = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(float)  # base depth
+    md = pred["metric_depth"].astype(float)  # base depth
     if f.lidar_uvz is None:
         render_segment_depth(f.image, assoc, sd, out_png, base_depth=md,
                              max_depth=DENSE_EVAL_MAX_DEPTH)
@@ -688,6 +692,15 @@ def process_frame(args, pipeline, scene, tokens, idx, out_dir, totals):
     print(f"Horizontal FOV: {h_fov:.1f} deg, vertical FOV: {v_fov:.1f} deg")
 
     f.pred = pipeline(image)
+    if split_method != "off":
+        n0 = len(f.pred["segments_info"])
+        kw = {"edge_thresh": 0.08} if split_method == "depth" else {}
+        f.pred["seg_map"], f.pred["segments_info"] = split_segments(
+            f.pred, pipeline.id2label, split_method, labels=split_labels,
+            bands=False, **kw)
+        print(f"Split {', '.join(split_labels)}: {n0} -> "
+              f"{len(f.pred['segments_info'])} segments")
+
     f.results = compute_segment_depths(
         f.pred["seg_map"], f.pred["segments_info"], pipeline.id2label, f.pred["closeness"],
         erosion_px=args.erosion, min_pixels=args.min_pixels,
