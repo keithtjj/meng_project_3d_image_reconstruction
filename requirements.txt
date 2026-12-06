@@ -1,6 +1,6 @@
 # Core pipeline
 torch>=2.1
-transformers>=4.45
+transformers>=4.49.0
 pillow>=10.1
 numpy>=1.24
 matplotlib>=3.6

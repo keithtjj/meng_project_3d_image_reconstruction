@@ -25,7 +25,7 @@ from .config import DEFAULT_MODELS_DIR, DEPTH_MODEL_ID, METRIC_DEPTH_MODEL_ID, S
 # --------------------------------------------------------------------------- #
 def add_model_args(p):
     g = p.add_argument_group("models")
-    g.add_argument("--depth", choices=("relative", "metric", "both"), default="relative",
+    g.add_argument("--depth", choices=("relative", "metric", "both"), default="metric",
                    help="depth model(s) to run (default: %(default)s)")
     g.add_argument("--relative-model", default=DEPTH_MODEL_ID, metavar="ID",
                    help="relative depth model, Hub ID or local path")

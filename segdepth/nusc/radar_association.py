@@ -41,7 +41,7 @@ from ..config import AssocConfig
 from ..utils import erode_mask
 
 NONE = -1
-RANGE_BINS = [(0, 10), (10, 20), (20, 40), (40, 80)]
+RANGE_BINS = [(0, 10), (10, 20), (20, 30), (30, 50)]
 MODES = ("many_to_one", "one_to_one", "pixel_one_to_one")
 
 
@@ -117,7 +117,7 @@ class RadarProjection:
     az: np.ndarray        # (m,) azimuth in the radar frame (rad)
     xy_ego: np.ndarray    # (m, 2) zero-elevation position, ego frame at camera time
     in_image: np.ndarray  # (m,) search window overlaps the image
-    in_range: np.ndarray  # (m,) point can be used by the dense estimator
+    in_range: np.ndarray  # (m,) in-image point within cfg.max_range
     valid: np.ndarray     # (m,) in_image & in_range: rows of the cost matrix
 
 
@@ -159,10 +159,7 @@ def project_radar(pts, cam, cfg):
         v_lo, v_hi = np.fmin.reduce(v, axis=1) - mg, np.fmax.reduce(v, axis=1) + mg
         in_image = (np.isfinite(u_lo) & np.isfinite(v_lo) & (Z0 > cfg.min_range)
                     & (u_hi >= 0) & (u_lo <= W - 1) & (v_hi >= 0) & (v_lo <= H - 1))
-        # Keep radar points outside the nominal model/sensor range.  Saturated
-        # metric depths are still usable as calibrated inputs; limiting rows
-        # here would discard exactly the far points needed for dense estimation.
-        in_range = in_image & (Z0 > cfg.min_range)
+        in_range = in_image & (r <= cfg.max_range)
         uv0 = (in_image & np.isfinite(u[:, 0]) & np.isfinite(v[:, 0])
                & (u[:, 0] >= 0) & (u[:, 0] < W) & (v[:, 0] >= 0) & (v[:, 0] < H))
 
@@ -510,7 +507,8 @@ class CostMatrixAssociator:
                   f"{out['n_in_range']} in-range points assigned to {out['n_segments_used']} "
                   f"segments ({out['n_unassigned_rejected']} rejected, "
                   f"{out['n_unassigned_no_candidate']} without candidates, "
-                  f"{out['n_beyond_range']} beyond {out['depth_cutoff_m']} m); median |dr| "
+                  f"{out['n_beyond_range']} beyond {out['radar_max_range_m']} m radar range); "
+                  f"median |dr| "
                   f"{out['median_abs_range_residual_m']} m, |daz| "
                   f"{out['median_abs_azimuth_residual_deg']} deg")
             if out["scale_at_bound"]:
@@ -727,7 +725,7 @@ def _draw_overlay(ax, assoc, image, colour, status=None):
         Line2D([], [], marker="x", ls="none", color="red", label="rejected: cost above gate"),
         Line2D([], [], marker="+", ls="none", color="orange", label="no candidate segment"),
         Line2D([], [], marker="D", ls="none", mfc="none", mec="0.6",
-               label=f"beyond {assoc.cfg.depth_cutoff:.0f} m (excluded)"),
+               label=f"beyond {assoc.cfg.max_range:.0f} m radar range (excluded)"),
     ]
     if status is not None:
         handles.append(Line2D([], [], marker="s", ls="none", mfc="none", mec="magenta",

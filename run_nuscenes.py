@@ -18,6 +18,8 @@ Per keyframe:
       --dense-depth      dense metric depth from per-segment radar factors
                          (average factor for segments without radar), compared
                          with LiDAR and with the base Depth Anything depth
+      --dense-depth-classes CLASS,...
+                         restrict dense-depth evaluation to these classes
       --assoc-only       image overlay only (no cost curve or factor panels)
 A depth-vs-range plot (metric depth against LiDAR depth and against associated
 radar depth) is saved per keyframe and pooled over the scene.
@@ -61,7 +63,7 @@ from segdepth.reporting import print_table, save_json, save_results
 from segdepth.visualisation import render_labeled_depth_image
 from segdepth.segment_split import split_segments
 
-DENSE_EVAL_MAX_DEPTH = 80.0     # metric outdoor model range
+DENSE_EVAL_MAX_DEPTH = 50.0     # metric outdoor model range
 BIN_NAMES = [f"{lo}-{hi} m" for lo, hi in RANGE_BINS]
 
 nusc = None
@@ -106,6 +108,8 @@ def parse_args():
                    help="ground truth for --eval-assoc (default: %(default)s)")
     g.add_argument("--dense-depth", action="store_true",
                    help="dense metric depth from per-segment radar factors")
+    g.add_argument("--dense-depth-classes", metavar="CLASS,...",
+                   help="comma-separated classes for dense-depth evaluation (default: all)")
     g.add_argument("--bev-range", type=float, default=60.0,
                    help="forward range of the bird's-eye view in metres (default: %(default)s)")
     g.add_argument("--no-bev-boxes", action="store_true",
@@ -146,6 +150,14 @@ def parse_args():
     _, metric = model_ids(args)
     if (args.eval_assoc or args.dense_depth) and args.radar != "cost":
         p.error("--eval-assoc and --dense-depth require --radar cost")
+    if args.dense_depth_classes is not None:
+        classes = {label.strip().lower() for label in args.dense_depth_classes.split(",")
+                   if label.strip()}
+        if not classes:
+            p.error("--dense-depth-classes must contain at least one class")
+        if not args.dense_depth:
+            p.error("--dense-depth-classes requires --dense-depth")
+        args.dense_depth_classes = classes
     if args.radar == "cost" and metric is None:
         p.error("--radar cost uses metric depth; add --depth metric or --depth both")
 
@@ -203,10 +215,40 @@ def depth_metrics(pred, gt):
     pred, gt = pred[ok], gt[ok]
     if not len(gt):
         return None
+    err = np.abs(pred - gt)
     r = np.maximum(pred / gt, gt / pred)
-    return {"n": int(len(gt)), "abs_rel": round(float(np.mean(np.abs(pred - gt) / gt)), 4),
+    return {"n": int(len(gt)), "abs_rel": round(float(np.mean(err / gt)), 4),
+            "mae_m": round(float(np.mean(err)), 3),
             "rmse_m": round(float(np.sqrt(np.mean((pred - gt) ** 2))), 3),
             "delta_1_25": round(float(np.mean(r < 1.25)), 4)}
+
+
+def _print_metrics(name, st):
+    if st:
+        mae = f"MAE {st['mae_m']:.2f} m  " if st.get("mae_m") is not None else ""
+        print(f"  {name:<34} AbsRel {st['abs_rel']:.3f}  {mae}RMSE {st['rmse_m']:.2f} m  "
+              f"d<1.25 {st['delta_1_25']:.3f}  (n={st['n']})")
+
+
+def _print_vs_base(cmp, title):
+    print(f"  {title}")
+    print(f"    {'':<20}{'n':>8}{'base AbsRel':>13}{'new AbsRel':>12}{'change':>9}"
+          f"{'base MAE':>10}{'new MAE':>9}{'base bias':>11}{'new bias':>10}{'win':>7}{'loss':>7}")
+
+    def row(name, c):
+        if not c:
+            return
+        b, n = c["base"], c["new"]
+        mae = lambda s: "-" if s.get("mae_m") is None else f"{s['mae_m']:.2f}"
+        print(f"    {name:<20}{c['n']:>8}{b['abs_rel']:>13.3f}{n['abs_rel']:>12.3f}"
+              f"{_pct(c['rel_change_abs_rel']):>9}{mae(b):>10}{mae(n):>9}"
+              f"{_bias(b['log_bias']):>11}{_bias(n['log_bias']):>10}"
+              f"{100 * c['win_rate']:>6.0f}%{100 * c['loss_rate']:>6.0f}%")
+
+    row("overall", cmp["overall"])
+    for group in ("by_true_depth", "by_source", "by_class"):
+        for k, c in cmp.get(group, {}).items():
+            row(k, c)
 
 
 def depth_metrics_by_bin(pred, gt):
@@ -247,13 +289,6 @@ def _print_assoc(metrics, header):
                      f"{_f(s['clutter_assigned_rate'])}")
         print(line)
 
-
-def _print_metrics(name, st):
-    if st:
-        print(f"  {name:<34} AbsRel {st['abs_rel']:.3f}  RMSE {st['rmse_m']:.2f} m  "
-              f"d<1.25 {st['delta_1_25']:.3f}  (n={st['n']})")
-
-
 def _print_bin_table(title, table, key, fmt):
     print(f"  {title}")
     print("    " + f"{'':<34}" + "".join(f"{b:>11}" for b in BIN_NAMES))
@@ -281,26 +316,6 @@ def _print_saturation(sat):
              for b in BIN_NAMES]
     print("    " + f"{'excluded':<10}" + "".join(f"{c:>11}" for c in cells))
     print("    " + f"{'points':<10}" + "".join(f"{sat[b]['lidar_points']:>11}" for b in BIN_NAMES))
-
-
-def _print_vs_base(cmp, title):
-    print(f"  {title}")
-    print(f"    {'':<20}{'n':>8}{'base AbsRel':>13}{'new AbsRel':>12}{'change':>9}"
-          f"{'base bias':>11}{'new bias':>10}{'win':>7}{'loss':>7}")
-
-    def row(name, c):
-        if not c:
-            return
-        b, n = c["base"], c["new"]
-        print(f"    {name:<20}{c['n']:>8}{b['abs_rel']:>13.3f}{n['abs_rel']:>12.3f}"
-              f"{_pct(c['rel_change_abs_rel']):>9}{_bias(b['log_bias']):>11}"
-              f"{_bias(n['log_bias']):>10}{100 * c['win_rate']:>6.0f}%"
-              f"{100 * c['loss_rate']:>6.0f}%")
-
-    row("overall", cmp["overall"])
-    for group in ("by_true_depth", "by_source", "by_class"):
-        for k, c in cmp.get(group, {}).items():
-            row(k, c)
 
 
 # --------------------------------------------------------------------------- #
@@ -448,19 +463,30 @@ def run_dense_depth(args, f, assoc, sd, totals):
 
     u, v, z = f.lidar_uvz
     raw = md[v, u]
+    label_of = {int(r["segment_id"]): r["label"] for r in f.results}
+    seg_ids_all = assoc.seg_map[v, u]
+    labels_all = np.array([label_of.get(int(s_), "unlabelled") for s_ in seg_ids_all],
+                          dtype=object)
+    class_ok = np.ones(len(z), dtype=bool)
+    if args.dense_depth_classes:
+        class_ok = np.isin(np.char.lower(labels_all.astype(str)),
+                           list(args.dense_depth_classes))
+
     in_range = (z > 0) & (z <= DENSE_EVAL_MAX_DEPTH)
     for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
-        b = in_range & (z >= lo) & (z < hi)
+        b = class_ok & in_range & (z >= lo) & (z < hi)
         totals.saturation[f"{name}|total"] += int(b.sum())
         totals.saturation[f"{name}|valid"] += int((b & np.isfinite(raw)).sum())
 
     # Same LiDAR points for every map: in range, base valid, not in an excluded segment
-    ok = in_range & np.isfinite(raw)
+    visual_ok = in_range & np.isfinite(raw)
+    ok = class_ok & visual_ok
     pm, g = raw[ok], z[ok].astype(float)
     dn, src = sd.depth[v, u][ok].astype(float), sd.source[v, u][ok]
-    seg_ids = assoc.seg_map[v, u][ok]
-    label_of = {int(r["segment_id"]): r["label"] for r in f.results}
-    lab = np.array([label_of.get(int(s_), "unlabelled") for s_ in seg_ids], dtype=object)
+    seg_ids, lab = seg_ids_all[ok], labels_all[ok]
+    if args.dense_depth_classes and not ok.any():
+        print(f"No LiDAR points found for dense-depth classes "
+              f"{', '.join(sorted(args.dense_depth_classes))}.")
     totals.dense.append({"pred": pm, "gt": g, "seg": dn, "src": src, "label": lab,
                          "global": sd.global_factor * pm, "lidar_scale": f.lidar_scale})
 
@@ -468,7 +494,9 @@ def run_dense_depth(args, f, assoc, sd, totals):
             "radar_global_scale": sd.global_factor * pm}
     if f.lidar_scale is not None:
         maps["oracle_lidar_scale"] = f.lidar_scale * pm
-    print(f"Dense metric depth vs LiDAR (up to {DENSE_EVAL_MAX_DEPTH:.0f} m):")
+    class_note = (f", classes: {', '.join(sorted(args.dense_depth_classes))}"
+                  if args.dense_depth_classes else "")
+    print(f"Dense metric depth vs LiDAR (up to {DENSE_EVAL_MAX_DEPTH:.0f} m{class_note}):")
     rep = {}
     for name, m in maps.items():
         rep[name] = depth_metrics(m, g)
@@ -499,11 +527,14 @@ def run_dense_depth(args, f, assoc, sd, totals):
         label = label_of.get(sid, "?")
         if label.lower() in excl:
             continue
+        if args.dense_depth_classes and label.lower() not in args.dense_depth_classes:
+            continue
         totals.seg_check.append({"source": "radar" if sid in sd.factor_of else "fallback",
                                  "factor": sd.factor_of.get(sid, sd.fallback_factor),
                                  "lidar": lfac, "label": label})
 
-    render_segment_depth(f.image, assoc, sd, out_png, lidar_uvz=(u[ok], v[ok], g),
+    render_segment_depth(f.image, assoc, sd, out_png,
+                         lidar_uvz=(u[visual_ok], v[visual_ok], z[visual_ok].astype(float)),
                          base_depth=md, max_depth=DENSE_EVAL_MAX_DEPTH)
 
 
@@ -536,6 +567,8 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
     cfg = getattr(args, "assoc_cfg", AssocConfig())
     agg = {"frames": n_frames,
            "settings": {"set": args.set, "lidar": args.lidar,
+                        "dense_depth_classes": (sorted(args.dense_depth_classes)
+                                                if args.dense_depth_classes else None),
                         "assoc_only": getattr(args, "assoc_only", False),
                         "eval_gt": getattr(args, "eval_gt", "boxes"),
                         "assoc": {k: (sorted(v) if isinstance(v, frozenset) else v)
@@ -649,8 +682,11 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
 
     if "dense_depth" in agg:
         share = agg.get("pixel_share_own_radar")
+        classes = agg["settings"]["dense_depth_classes"]
+        class_note = f", classes: {', '.join(classes)}" if classes else ""
         print(f"  Dense depth vs LiDAR (own radar factor on "
-              f"{'-' if share is None else f'{100 * share:.1f}%'} of valid pixels):")
+              f"{'-' if share is None else f'{100 * share:.1f}%'} of valid pixels"
+              f"{class_note}):")
         for m, o in agg["dense_depth"].items():
             _print_metrics(m, o)
         for name, by in agg["dense_depth_by_source"].items():

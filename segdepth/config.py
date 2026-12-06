@@ -25,14 +25,16 @@ from dataclasses import dataclass
 SEG_MODEL_ID = "facebook/mask2former-swin-large-cityscapes-panoptic"
 DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Large-hf"            # relative
 METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
+# METRIC_DEPTH_MODEL_ID = "apple/DepthPro-hf"
 DEFAULT_MODELS_DIR = "models"
 METRIC_SATURATION = 0.98
 
 # --------------------------------------------------------------------------- #
 # Sensor and model ranges
 # --------------------------------------------------------------------------- #
-RADAR_MAX_RANGE = 250.0   # m, Continental ARS 408-21 far-range limit (nuScenes paper: returns up to ~200 m)
-METRIC_MAX_DEPTH = 80.0   # m, Depth Anything V2 outdoor metric models (indoor models: 20 m)
+RADAR_MAX_RANGE = 70.0   # m, Continental ARS 408-21 far-range limit (nuScenes paper: returns up to ~200 m)
+METRIC_MAX_DEPTH = 80.0   # m, project cutoff used for metric-depth validity and normalization
+                          # Depth Anything V2 outdoor metric models (indoor models: 20 m)
 
 # --------------------------------------------------------------------------- #
 # Classes
@@ -59,9 +61,9 @@ class AssocConfig:
     window_margin_px: int = 3          # extra pixels around the projected search window
     pixel_stride: int = 3              # candidate pixels sampled every k rows and columns
     min_range: float = 1.0             # minimum camera depth of a radar point (m)
-    # Nominal sensor/model range limits (retained for reporting/config compatibility;
-    # dense estimation also uses points beyond these limits)
+    # Radar points beyond max_range are excluded from association.
     max_range: float = RADAR_MAX_RANGE
+    # Nominal metric-depth validity range; does not gate radar association.
     metric_max_depth: float = METRIC_MAX_DEPTH
     depth_saturation: float = METRIC_SATURATION
     # Candidate segments
@@ -87,7 +89,7 @@ class AssocConfig:
     seg_min_points: int = 1            # radar points a segment needs for its own factor
     seg_range_factor: float = 1.0      # range tolerance multiplier of the assignment used
                                        # (1 = stage 1 assignment; larger reduces gate truncation)
-    seg_fallback: str = "mean"         # mean | weighted | median: factor for segments without radar
+    seg_fallback: str = "median"         # mean | weighted | median: factor for segments without radar
     seg_factor_min: float = 0.3        # per-point factors outside this interval are discarded
     seg_factor_max: float = 3.0
 

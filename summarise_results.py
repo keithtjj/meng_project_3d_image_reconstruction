@@ -11,8 +11,9 @@ Inputs (under --results-dir, one sub-folder per scene):
   {stem}_depth_vs_base_segments.json    per keyframe, per segment
   {scene}_{camera}_aggregate.json       per scene (saturation)
 
-Pooling is exact for means (AbsRel, delta, win/loss rates; RMSE via mean
-square) and for association counts. Medians (log bias) are per frame only.
+Pooling is exact for means (AbsRel, MAE, delta, win/loss rates; RMSE via mean
+square) and for association counts. Medians (log bias) are per frame only. MAE
+is left empty where any contributing frame lacks it (runs before MAE was added).
 
 Outputs (in --out, default {results-dir}/report):
   tables   frames, scenes, methods, vs_base_by_depth, vs_base_by_source,
@@ -45,12 +46,15 @@ META_RE = re.compile(r"^(?P<scene>.+)_(?P<idx>\d{3})_(?P<cam>CAM_[A-Z_]+)_meta\.
 BINS = ["0-10 m", "10-20 m", "20-40 m", "40-80 m"]
 METHODS = {"metric_unscaled": "Base Depth Anything",
            "radar_global_scale": "Radar global factor",
+           "radar_global_affine": "Radar global scale+shift",
            "radar_segment": "Radar per-segment",
            "oracle_lidar_scale": "Oracle LiDAR scale"}
 EXTRA = {"radar_segment_own_radar": "Radar per-segment (own-radar pixels)",
          "radar_segment_fallback": "Radar per-segment (fallback pixels)"}
 COLORS = {"metric_unscaled": "0.6", "radar_global_scale": "tab:orange",
-          "radar_segment": "tab:blue", "oracle_lidar_scale": "tab:green"}
+          "radar_global_affine": "tab:purple", "radar_segment": "tab:blue",
+          "oracle_lidar_scale": "tab:green"}
+METRIC_NAMES = {"abs_rel": "AbsRel", "mae_m": "MAE (m)"}
 
 
 # --------------------------------------------------------------------------- #
@@ -102,17 +106,30 @@ def _frame_get(f, *keys):
 # --------------------------------------------------------------------------- #
 # Pooling
 # --------------------------------------------------------------------------- #
+def _wmean(items, w, key, square=False):
+    """Weighted mean of key over items; None if any item lacks it."""
+    vals = [s.get(key) for s in items]
+    if any(v is None for v in vals):
+        return None
+    v = np.array(vals, float)
+    return float(np.sqrt(np.sum(w * v ** 2))) if square else float(np.sum(w * v))
+
+
 def pool_stats(items):
-    """Exact pooling of {n, abs_rel, rmse_m, delta_1_25} dicts."""
+    """Exact pooling of {n, abs_rel, mae_m, rmse_m, delta_1_25} dicts."""
     items = [s for s in items if s and s.get("n") and s.get("abs_rel") is not None]
     if not items:
         return None
     n = np.array([s["n"] for s in items], float)
     w = n / n.sum()
-    arr = lambda k: np.array([s.get(k, np.nan) for s in items], float)
-    return {"n": int(n.sum()), "abs_rel": float(np.sum(w * arr("abs_rel"))),
-            "rmse_m": float(np.sqrt(np.sum(w * arr("rmse_m") ** 2))),
-            "delta_1_25": float(np.sum(w * arr("delta_1_25"))), "frames": len(items)}
+    return {"n": int(n.sum()), "abs_rel": _wmean(items, w, "abs_rel"),
+            "mae_m": _wmean(items, w, "mae_m"),
+            "rmse_m": _wmean(items, w, "rmse_m", square=True),
+            "delta_1_25": _wmean(items, w, "delta_1_25"), "frames": len(items)}
+
+
+def _change_pct(new, base):
+    return None if new is None or base in (None, 0) else 100 * (new - base) / base
 
 
 def pool_paired(items):
@@ -124,13 +141,14 @@ def pool_paired(items):
     w = n / n.sum()
     b = pool_stats([c["base"] for c in items])
     nw = pool_stats([c["new"] for c in items])
-    wm = lambda k: float(np.sum(w * np.array([c.get(k, np.nan) for c in items], float)))
     return {"n": int(n.sum()), "frames": len(items),
             "base_abs_rel": b["abs_rel"], "new_abs_rel": nw["abs_rel"],
-            "change_pct": 100 * (nw["abs_rel"] - b["abs_rel"]) / b["abs_rel"] if b["abs_rel"] else None,
+            "change_pct": _change_pct(nw["abs_rel"], b["abs_rel"]),
+            "base_mae_m": b["mae_m"], "new_mae_m": nw["mae_m"],
+            "mae_change_pct": _change_pct(nw["mae_m"], b["mae_m"]),
             "base_rmse_m": b["rmse_m"], "new_rmse_m": nw["rmse_m"],
             "base_delta_1_25": b["delta_1_25"], "new_delta_1_25": nw["delta_1_25"],
-            "win_rate": wm("win_rate"), "loss_rate": wm("loss_rate")}
+            "win_rate": _wmean(items, w, "win_rate"), "loss_rate": _wmean(items, w, "loss_rate")}
 
 
 def summarise_counts(counts):
@@ -159,26 +177,31 @@ def sum_counts(frames):
     return tot
 
 
-def bootstrap(frames, unit, n_boot=5000, seed=0):
-    """AbsRel change (new - base) with resampling of frames or whole scenes."""
+def bootstrap(frames, unit, metric="abs_rel", n_boot=5000, seed=0):
+    """Change (new - base) of a mean metric (abs_rel or mae_m), resampling frames
+    or whole scenes. Frames lacking the metric are skipped."""
     acc = {}
     for f in frames:
         o = _frame_get(f, "dense_depth", "vs_base", "overall")
         if not o or not o.get("n"):
             continue
+        b, nw = o["base"].get(metric), o["new"].get(metric)
+        if b is None or nw is None:
+            continue
         key = f["scene"] if unit == "scene" else (f["scene"], f["idx"])
         a = acc.setdefault(key, [0.0, 0.0, 0.0])
         a[0] += o["n"]
-        a[1] += o["base"]["abs_rel"] * o["n"]
-        a[2] += o["new"]["abs_rel"] * o["n"]
+        a[1] += b * o["n"]
+        a[2] += nw * o["n"]
     if len(acc) < 2:
         return None
     n, sb, sn = np.array(list(acc.values())).T
     pick = np.random.default_rng(seed).integers(0, len(n), (n_boot, len(n)))
     d = (sn[pick].sum(1) - sb[pick].sum(1)) / n[pick].sum(1)
     r = 100 * (sn[pick].sum(1) - sb[pick].sum(1)) / sb[pick].sum(1)
-    return {"unit": unit, "units": len(n),
-            "delta_abs_rel": (sn.sum() - sb.sum()) / n.sum(),
+    return {"metric": metric, "unit": unit, "units": len(n),
+            "base": sb.sum() / n.sum(), "new": sn.sum() / n.sum(),
+            "delta": (sn.sum() - sb.sum()) / n.sum(),
             "ci95_low": np.percentile(d, 2.5), "ci95_high": np.percentile(d, 97.5),
             "change_pct": 100 * (sn.sum() - sb.sum()) / sb.sum(),
             "change_pct_ci95_low": np.percentile(r, 2.5),
@@ -204,8 +227,11 @@ def frame_table(frames):
         rows.append({
             "scene": f["scene"], "keyframe": f["idx"], "n_lidar": ov.get("n"),
             **{f"abs_rel_{k}": _get(lc, k, "abs_rel") for k in METHODS},
+            **{f"mae_{k}": _get(lc, k, "mae_m") for k in METHODS},
             "change_pct": None if ov.get("rel_change_abs_rel") is None
             else 100 * ov["rel_change_abs_rel"],
+            "mae_change_pct": None if ov.get("rel_change_mae") is None
+            else 100 * ov["rel_change_mae"],
             "win_rate": ov.get("win_rate"), "loss_rate": ov.get("loss_rate"),
             "base_bias_pct": _bias_pct(_get(ov, "base", "log_bias")),
             "new_bias_pct": _bias_pct(_get(ov, "new", "log_bias")),
@@ -218,7 +244,8 @@ def frame_table(frames):
             "assoc_recall": ev.get("recall"), "assoc_precision": ev.get("precision")})
     if not rows:
         return pd.DataFrame()
-    return pd.DataFrame(rows).sort_values(["scene", "keyframe"]).reset_index(drop=True)
+    df = pd.DataFrame(rows).sort_values(["scene", "keyframe"]).reset_index(drop=True)
+    return df.dropna(axis=1, how="all")                 # drop methods never computed
 
 
 def scene_table(frames):
@@ -233,13 +260,15 @@ def scene_table(frames):
         for k in METHODS:
             s = pool_stats([_frame_get(f, "dense_depth", "lidar_comparison", k) for f in fs])
             row[f"abs_rel_{k}"] = s and s["abs_rel"]
+            row[f"mae_{k}"] = s and s["mae_m"]
         p = pool_paired([_frame_get(f, "dense_depth", "vs_base", "overall") for f in fs])
         row.update(n_lidar=p and p["n"], change_pct=p and p["change_pct"],
+                   mae_change_pct=p and p["mae_change_pct"],
                    win_rate=p and p["win_rate"], loss_rate=p and p["loss_rate"])
         a = {r["method"]: r for r in summarise_counts(sum_counts(fs))}.get("cost_matrix", {})
         row.update(assoc_recall=a.get("recall"), assoc_precision=a.get("precision"))
         rows.append(row)
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows).dropna(axis=1, how="all")
 
 
 def methods_table(frames):
@@ -247,7 +276,9 @@ def methods_table(frames):
     for k, name in {**METHODS, **EXTRA}.items():
         s = pool_stats([_frame_get(f, "dense_depth", "lidar_comparison", k) for f in frames])
         if s:
-            rows.append({"method": name, **s})
+            rows.append({"method": name, "n": s["n"], "abs_rel": s["abs_rel"],
+                         "mae_m": s["mae_m"], "rmse_m": s["rmse_m"],
+                         "delta_1_25": s["delta_1_25"], "frames": s["frames"]})
     return pd.DataFrame(rows)
 
 
@@ -279,15 +310,20 @@ def segment_frame(frames):
 def segment_summary(seg, by):
     if seg.empty:
         return pd.DataFrame()
+    has_mae = {"base_mae_m", "new_mae_m"} <= set(seg.columns)
     rows = []
     for key, g in seg.groupby(by):
         w = g["n_lidar"].astype(float)
-        rows.append({by: key, "segments": len(g), "lidar_points": int(w.sum()),
-                     "median_factor_err_pct": 100 * float(np.median(g["factor_err"])),
-                     "median_abs_factor_err_pct": 100 * float(np.median(np.abs(g["factor_err"]))),
-                     "base_abs_rel": float(np.average(g["base_abs_rel"], weights=w)),
-                     "new_abs_rel": float(np.average(g["new_abs_rel"], weights=w)),
-                     "share_improved": float((g["change"] < 0).mean())})
+        row = {by: key, "segments": len(g), "lidar_points": int(w.sum()),
+               "median_factor_err_pct": 100 * float(np.median(g["factor_err"])),
+               "median_abs_factor_err_pct": 100 * float(np.median(np.abs(g["factor_err"]))),
+               "base_abs_rel": float(np.average(g["base_abs_rel"], weights=w)),
+               "new_abs_rel": float(np.average(g["new_abs_rel"], weights=w))}
+        if has_mae and g[["base_mae_m", "new_mae_m"]].notna().all().all():
+            row["base_mae_m"] = float(np.average(g["base_mae_m"], weights=w))
+            row["new_mae_m"] = float(np.average(g["new_mae_m"], weights=w))
+        row["share_improved"] = float((g["change"] < 0).mean())
+        rows.append(row)
     return pd.DataFrame(rows).sort_values("lidar_points", ascending=False).reset_index(drop=True)
 
 
@@ -354,7 +390,7 @@ class Report:
 
     def write(self):
         (self.out / "report.md").write_text("\n".join(self.md))
-        print(f"  saved report.md")
+        print("  saved report.md")
 
 
 # --------------------------------------------------------------------------- #
@@ -364,26 +400,35 @@ def _f(s):
     return pd.to_numeric(s, errors="coerce").astype(float)
 
 
+def _has(df, col):
+    return col in df and _f(df[col]).notna().any()
+
+
 def fig_methods_by_scene(scenes):
-    cols = [k for k in METHODS if f"abs_rel_{k}" in scenes and _f(scenes[f"abs_rel_{k}"]).notna().any()]
-    if scenes.empty or not cols:
+    rows = [(p, n) for p, n in (("abs_rel", "AbsRel"), ("mae", "MAE (m)"))
+            if any(_has(scenes, f"{p}_{k}") for k in METHODS)]
+    if scenes.empty or not rows:
         return None
-    x, w = np.arange(len(scenes)), 0.8 / len(cols)
-    fig, ax = plt.subplots(figsize=(max(8, 0.9 * len(scenes) + 3), 4.5))
-    for i, k in enumerate(cols):
-        ax.bar(x + (i - (len(cols) - 1) / 2) * w, _f(scenes[f"abs_rel_{k}"]), w,
-               label=METHODS[k], color=COLORS[k])
-    ax.set_xticks(x)
-    ax.set_xticklabels(scenes["scene"], rotation=45, ha="right")
-    ax.set_ylabel("AbsRel vs LiDAR")
-    ax.set_title("Dense depth AbsRel by scene")
-    ax.legend(fontsize=8)
-    ax.grid(axis="y", alpha=0.3)
+    fig, axes = plt.subplots(len(rows), 1, figsize=(max(8, 0.9 * len(scenes) + 3), 4.2 * len(rows)),
+                             squeeze=False)
+    x = np.arange(len(scenes))
+    for ax, (prefix, name) in zip(axes[:, 0], rows):
+        cols = [k for k in METHODS if _has(scenes, f"{prefix}_{k}")]
+        w = 0.8 / len(cols)
+        for i, k in enumerate(cols):
+            ax.bar(x + (i - (len(cols) - 1) / 2) * w, _f(scenes[f"{prefix}_{k}"]), w,
+                   label=METHODS[k], color=COLORS[k])
+        ax.set_xticks(x)
+        ax.set_xticklabels(scenes["scene"], rotation=45, ha="right")
+        ax.set_ylabel(f"{name} vs LiDAR")
+        ax.set_title(f"Dense depth {name} by scene")
+        ax.legend(fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
     return fig
 
 
 def fig_frames(df):
-    if df.empty or _f(df["abs_rel_radar_segment"]).isna().all():
+    if df.empty or not _has(df, "abs_rel_radar_segment"):
         return None
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 5.5))
     scenes = sorted(df["scene"].unique())
@@ -413,31 +458,38 @@ def fig_frames(df):
     return fig
 
 
-def _paired_bars(ax, df, key):
+def _paired_bars(ax, df, key, metric):
+    """Base vs new bars of metric (abs_rel or mae_m) with the relative change."""
+    b, n = _f(df[f"base_{metric}"]), _f(df[f"new_{metric}"])
     x = np.arange(len(df))
-    ax.bar(x - 0.2, df["base_abs_rel"], 0.4, color="0.6", label="base Depth Anything")
-    ax.bar(x + 0.2, df["new_abs_rel"], 0.4, color="tab:blue", label="radar per-segment")
-    for xi, r in zip(x, df.itertuples()):
-        ax.text(xi, max(r.base_abs_rel, r.new_abs_rel) * 1.02,
-                f"{r.change_pct:+.0f}%\nn={r.n}", ha="center", va="bottom", fontsize=7)
+    ax.bar(x - 0.2, b, 0.4, color="0.6", label="base Depth Anything")
+    ax.bar(x + 0.2, n, 0.4, color="tab:blue", label="radar per-segment")
+    for xi, bv, nv, cnt in zip(x, b, n, df["n"]):
+        if np.isfinite(bv) and np.isfinite(nv) and bv:
+            ax.text(xi, max(bv, nv) * 1.02, f"{100 * (nv - bv) / bv:+.0f}%\nn={cnt}",
+                    ha="center", va="bottom", fontsize=7)
     ax.set_xticks(x)
     ax.set_xticklabels(df[key], rotation=0 if len(df) <= 6 else 45,
                        ha="center" if len(df) <= 6 else "right")
-    ax.set_ylabel("AbsRel vs LiDAR")
-    ax.set_ylim(0, max(df["base_abs_rel"].max(), df["new_abs_rel"].max()) * 1.3)
+    ax.set_ylabel(f"{METRIC_NAMES[metric]} vs LiDAR")
+    top = np.nanmax(np.r_[b, n])
+    ax.set_ylim(0, top * 1.3 if np.isfinite(top) and top > 0 else 1)
     ax.legend(fontsize=8)
 
 
 def fig_depth_bins(bins, source):
     if bins.empty:
         return None
-    fig, axes = plt.subplots(1, 2 if len(source) else 1, figsize=(13 if len(source) else 7, 4.5))
-    axes = np.atleast_1d(axes)
-    _paired_bars(axes[0], bins, "true_depth")
-    axes[0].set_title("By LiDAR depth (all keyframes)")
+    metrics = [m for m in ("abs_rel", "mae_m") if _has(bins, f"base_{m}")]
+    panels = [(bins, "true_depth", "by LiDAR depth")]
     if len(source):
-        _paired_bars(axes[1], source, "source")
-        axes[1].set_title("By factor source")
+        panels.append((source, "source", "by factor source"))
+    fig, axes = plt.subplots(len(metrics), len(panels),
+                             figsize=(6.5 * len(panels), 4.3 * len(metrics)), squeeze=False)
+    for r, metric in enumerate(metrics):
+        for c, (df, key, title) in enumerate(panels):
+            _paired_bars(axes[r, c], df, key, metric)
+            axes[r, c].set_title(f"{METRIC_NAMES[metric]} {title}")
     return fig
 
 
@@ -449,7 +501,9 @@ def fig_class_change(classes):
     col = ["tab:blue" if c < 0 else "tab:red" for c in d["change_pct"]]
     ax.barh(d["class"], d["change_pct"], color=col)
     for y, r in enumerate(d.itertuples()):
-        ax.text(r.change_pct, y, f" {r.base_abs_rel:.3f}->{r.new_abs_rel:.3f} (n={r.n})",
+        mae = "" if r.base_mae_m is None or not np.isfinite(r.base_mae_m) \
+            else f", MAE {r.base_mae_m:.2f}->{r.new_mae_m:.2f} m"
+        ax.text(r.change_pct, y, f" {r.base_abs_rel:.3f}->{r.new_abs_rel:.3f}{mae} (n={r.n})",
                 va="center", ha="left" if r.change_pct >= 0 else "right", fontsize=7)
     ax.axvline(0, color="k", lw=1)
     ax.set_xlabel("AbsRel change vs base (%)")
@@ -488,14 +542,16 @@ def fig_segment_factors(seg):
 
 
 def fig_global_factor(df):
-    if df.empty or _f(df["lidar_scale"]).isna().all():
+    if df.empty or not _has(df, "lidar_scale"):
         return None
     fig, ax = plt.subplots(figsize=(6, 6))
     ax.scatter(_f(df["lidar_scale"]), _f(df["global_factor"]), s=20, color="tab:orange",
                edgecolors="k", lw=0.3, label="global radar factor")
-    ax.scatter(_f(df["lidar_scale"]), _f(df["fallback_factor"]), s=20, marker="s",
-               color="0.5", edgecolors="k", lw=0.3, label="fallback factor")
-    v = _f(pd.concat([df["lidar_scale"], df["global_factor"], df["fallback_factor"]])).dropna()
+    if "fallback_factor" in df:
+        ax.scatter(_f(df["lidar_scale"]), _f(df["fallback_factor"]), s=20, marker="s",
+                   color="0.5", edgecolors="k", lw=0.3, label="fallback factor")
+    cols = [c for c in ("lidar_scale", "global_factor", "fallback_factor") if c in df]
+    v = _f(pd.concat([df[c] for c in cols])).dropna()
     lo, hi = v.min() - 0.05, v.max() + 0.05
     ax.plot([lo, hi], [lo, hi], "k--", lw=1)
     ax.set_xlim(lo, hi)
@@ -513,7 +569,7 @@ def fig_association(assoc):
     if assoc.empty:
         return None
     keys = [k for k in ("recall", "precision", "false_object_rate", "recall_thing",
-                        "recall_stuff", "label_accuracy") if k in assoc and _f(assoc[k]).notna().any()]
+                        "recall_stuff", "label_accuracy") if _has(assoc, k)]
     x, w = np.arange(len(assoc)), 0.8 / len(keys)
     fig, ax = plt.subplots(figsize=(max(7, 1.8 * len(assoc) + 2), 4.5))
     for i, k in enumerate(keys):
@@ -555,7 +611,8 @@ def main():
 
     rep = Report(out, a.formats)
     rep.text(f"{len(frames)} keyframes, {n_scenes} scene(s), camera {a.camera}. "
-             "Means are pooled exactly over LiDAR points; bias is per keyframe only.")
+             "Means (AbsRel, MAE, delta, win/loss) are pooled exactly over LiDAR points; "
+             "bias is per keyframe only. MAE is empty where any frame predates it.")
 
     frames_df = frame_table(frames)
     scenes_df = scene_table(frames)
@@ -568,11 +625,11 @@ def main():
     seg_src_df = segment_summary(seg, "factor_source")
     seg_lab_df = segment_summary(seg, "label")
     sat_df = saturation_table(root, a.camera, a.scenes)
-    boot_df = pd.DataFrame([b for b in (bootstrap(frames, "frame", a.n_boot),
-                                        bootstrap(frames, "scene", a.n_boot)) if b])
+    boot_df = pd.DataFrame([b for metric in ("abs_rel", "mae_m") for unit in ("frame", "scene")
+                            if (b := bootstrap(frames, unit, metric, a.n_boot))])
 
     rep.table("methods", methods_df, "Dense depth vs LiDAR, all keyframes")
-    rep.table("bootstrap", boot_df, "AbsRel change vs base: bootstrap intervals", nd=4)
+    rep.table("bootstrap", boot_df, "Change vs base (AbsRel and MAE): bootstrap intervals", nd=4)
     rep.table("scenes", scenes_df, "Per scene")
     rep.table("vs_base_by_depth", bins_df, "Radar per-segment vs base, by LiDAR depth")
     rep.table("vs_base_by_source", source_df, "Radar per-segment vs base, by factor source")
@@ -583,9 +640,10 @@ def main():
     rep.table("saturation", sat_df, "LiDAR points excluded (base depth saturated or invalid)", nd=1)
     rep.table("frames", frames_df, "Per keyframe")
 
-    rep.figure(fig_methods_by_scene(scenes_df), "fig_methods_by_scene", "AbsRel by scene")
+    rep.figure(fig_methods_by_scene(scenes_df), "fig_methods_by_scene", "AbsRel and MAE by scene")
     rep.figure(fig_frames(frames_df), "fig_frames", "Per-keyframe comparison")
-    rep.figure(fig_depth_bins(bins_df, source_df), "fig_depth_bins", "AbsRel by depth and source")
+    rep.figure(fig_depth_bins(bins_df, source_df), "fig_depth_bins",
+               "AbsRel and MAE by depth and source")
     rep.figure(fig_class_change(class_df), "fig_class_change", "AbsRel change by class")
     rep.figure(fig_segment_factors(seg), "fig_segment_factors", "Segment factors vs LiDAR")
     rep.figure(fig_global_factor(frames_df), "fig_global_factor", "Radar factors vs LiDAR scale")
@@ -596,10 +654,13 @@ def main():
     if len(methods_df):
         print("\n" + to_markdown(methods_df))
     if len(bins_df):
-        print("\n" + to_markdown(bins_df[["true_depth", "n", "base_abs_rel", "new_abs_rel",
-                                          "change_pct", "win_rate", "loss_rate"]]))
+        cols = ["true_depth", "n", "base_abs_rel", "new_abs_rel", "change_pct",
+                "base_mae_m", "new_mae_m", "mae_change_pct", "win_rate", "loss_rate"]
+        print("\n" + to_markdown(bins_df[[c for c in cols if c in bins_df]]))
     for b in boot_df.to_dict("records"):
-        print(f"\nAbsRel change ({b['units']} {b['unit']}s): {b['delta_abs_rel']:+.4f} "
+        unit = "m" if b["metric"] == "mae_m" else ""
+        print(f"\n{METRIC_NAMES[b['metric']]} change ({b['units']} {b['unit']}s): "
+              f"{b['base']:.3f}{unit} -> {b['new']:.3f}{unit}, {b['delta']:+.4f} "
               f"[{b['ci95_low']:+.4f}, {b['ci95_high']:+.4f}], {b['change_pct']:+.1f}% "
               f"[{b['change_pct_ci95_low']:+.1f}%, {b['change_pct_ci95_high']:+.1f}%]")
 

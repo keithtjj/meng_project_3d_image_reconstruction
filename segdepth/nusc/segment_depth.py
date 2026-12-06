@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .radar_association import NONE
+from .radar_association import NONE, RANGE_BINS
 
 FALLBACKS = ("mean", "weighted", "median")
 SOURCE_NONE, SOURCE_OWN, SOURCE_FALLBACK = 0, 1, 2
@@ -226,13 +226,13 @@ def _error_panel(fig, ax, image, depth, source, u, v, z, name, W, H):
         b = (src == code) & fin
         if b.any():
             parts.append(f"{lab} {np.mean(np.abs(e[b])):.3f} (n={int(b.sum())})")
-    ax.set_title(f"Error at LiDAR points, {name}: AbsRel " + ", ".join(parts))
+    ax.set_title((f"Error at LiDAR points, {name}: AbsRel " + ", ".join(parts)), wrap=True)
     ax.set_xlim(0, W)
     ax.set_ylim(H, 0)
     ax.axis("off")
 
 
-def _absrel_bins_panel(ax, base, new, u, v, z, bins=((0, 10), (10, 20), (20, 40), (40, 80))):
+def _absrel_bins_panel(ax, base, new, u, v, z, bins=RANGE_BINS):
     """AbsRel of base and new depth by LiDAR depth, on the same points."""
     b_d, n_d = base[v, u], new[v, u]
     ok = np.isfinite(b_d) & np.isfinite(n_d) & (b_d > 0) & (n_d > 0) & (z > 0)
@@ -323,7 +323,7 @@ def render_segment_depth(image, assoc, sd, out_path, lidar_uvz=None, max_depth=8
         if compare:
             _error_panel(fig, axes[1, 0], image, base_depth, sd.source, u, v, z,
                          "base", W, H)
-            _absrel_bins_panel(axes[1, 2], base_depth, sd.depth, u, v, z)
+            _absrel_bins_panel(axes[1, 2], base_depth, sd.depth, u, v, z, RANGE_BINS)
     else:
         for a in ([axes[1, 0], axes[1, 1], axes[1, 2]] if compare else [ax_err_new]):
             a.text(0.5, 0.5, "no LiDAR: errors not available", ha="center",
