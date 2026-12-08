@@ -8,6 +8,9 @@ default), with optional LiDAR validation and radar association.
 Per keyframe:
   * per-segment depth statistics and a labelled depth image
   * --lidar validate     compare depth estimates with projected LiDAR
+  * --global-align M     align the metric depth with projected raw radar depth
+                         before the association (RadarCam-Depth GA stage):
+                         off | var | const | ls | ransac
   * --radar heuristic    window / depth-consistent radar association
   * --radar cost         cost-matrix association (requires metric depth): radar
                          points are assigned to segments by range and azimuth
@@ -17,7 +20,8 @@ Per keyframe:
                          3D boxes, or nuScenes-lidarseg / panoptic point labels)
       --dense-depth      dense metric depth from per-segment radar factors
                          (average factor for segments without radar), compared
-                         with LiDAR and with the base Depth Anything depth
+                         with LiDAR, the base Depth Anything depth and (with
+                         --global-align) the globally aligned depth
       --dense-depth-classes CLASS,...
                          restrict dense-depth evaluation to these classes
       --assoc-only       image overlay only (no cost curve or factor panels)
@@ -27,7 +31,7 @@ radar depth) is saved per keyframe and pooled over the scene.
 Usage:
     python run_nuscenes.py --list-scenes
     python run_nuscenes.py --scene scene-0103 --samples all --depth metric \\
-        --lidar validate --assoc-only --eval-assoc --dense-depth
+        --lidar validate --radar cost --dense-depth --global-align ransac
     python run_nuscenes.py --scene scene-0103 --samples all --depth metric \\
         --lidar validate --radar cost --eval-assoc --dense-depth
     python run_nuscenes.py --all-scenes --samples 0 --depth metric --lidar validate
@@ -47,6 +51,8 @@ from segdepth.config import EXTENT, RADAR_IGNORE, AssocConfig
 from segdepth.nusc.assignment_eval import (annotation_footprints, assignment_status,
                                            evaluate_assignment, summarise_counts)
 from segdepth.nusc.depth_compare import bootstrap_delta, compare_frame, per_segment
+from segdepth.nusc.global_align import (GA_METHODS, GA_SPACES, alignment_residuals,
+                                        fit_global_alignment, radar_samples)
 from segdepth.nusc.lidar import add_lidar_stats, project_lidar
 from segdepth.nusc.radar_association import (NONE, RANGE_BINS, CostMatrixAssociator,
                                              ratio_by_range, render_association_figure,
@@ -60,15 +66,15 @@ from segdepth.nusc.segment_depth import (SOURCE_FALLBACK, SOURCE_OWN,
                                          segment_dense_depth, segment_lidar_factors)
 from segdepth.nusc.sensors import CameraModel, load_radar_points
 from segdepth.reporting import print_table, save_json, save_results
-from segdepth.visualisation import render_labeled_depth_image
 from segdepth.segment_split import split_segments
+from segdepth.visualisation import render_labeled_depth_image
 
-DENSE_EVAL_MAX_DEPTH = 50.0     # metric outdoor model range
+DENSE_EVAL_MAX_DEPTH = 50.0     # LiDAR evaluation limit (m)
 BIN_NAMES = [f"{lo}-{hi} m" for lo, hi in RANGE_BINS]
 
 nusc = None
-split_method = "depth"  # "off" | "components" | "depth" (split by depth edges) | "bands"
-split_labels = ["building, pole, traffic light, traffic sign"]  # labels to split
+split_method = "depth"  # "off" | "components" | "depth" (split by depth edges)
+split_labels = ["building", "pole", "traffic light", "traffic sign"]   # one label per entry
 
 
 # --------------------------------------------------------------------------- #
@@ -98,6 +104,18 @@ def parse_args():
                    help="sweeps accumulated per radar (default: %(default)s)")
     g.add_argument("--no-radar-filters", action="store_true",
                    help="keep radar points removed by the devkit's quality filters")
+
+    g = p.add_argument_group("global alignment (before the radar association)")
+    g.add_argument("--global-align", choices=GA_METHODS, default="off",
+                   help="align metric depth with projected raw radar depth (default: %(default)s)")
+    g.add_argument("--ga-space", choices=GA_SPACES, default="depth",
+                   help="space of the alignment (default: %(default)s)")
+    g.add_argument("--ga-const-scale", type=float, default=None,
+                   help="scale for --global-align const")
+    g.add_argument("--ga-window", type=int, default=2,
+                   help="half-size of the depth window at each radar point (default: %(default)s)")
+    g.add_argument("--ga-min-points", type=int, default=5,
+                   help="minimum radar samples for a per-frame fit (default: %(default)s)")
 
     g = p.add_argument_group("analyses (require --radar cost)")
     g.add_argument("--assoc-only", action="store_true",
@@ -161,6 +179,14 @@ def parse_args():
     if args.radar == "cost" and metric is None:
         p.error("--radar cost uses metric depth; add --depth metric or --depth both")
 
+    if args.global_align != "off":
+        if args.radar == "off":
+            p.error("--global-align needs radar points; add --radar cost")
+        if metric is None:
+            p.error("--global-align uses metric depth; add --depth metric or --depth both")
+        if args.global_align == "const" and (args.ga_const_scale is None or args.ga_const_scale <= 0):
+            p.error("--global-align const needs a positive --ga-const-scale")
+
     args.assoc_cfg = AssocConfig()
     try:
         apply_overrides(args.set, {"assoc": args.assoc_cfg})
@@ -168,6 +194,10 @@ def parse_args():
         p.error(str(e))
     if args.assoc_only:
         args.assoc_cfg.cost_curve = False
+    if args.global_align != "off" and not any(
+            s.split("=", 1)[0].strip() == "assoc.scale_init" for s in args.set):
+        args.assoc_cfg.scale_init = 1.0            # depth is already aligned with radar
+        print("Note: --global-align sets assoc.scale_init=1.0 (override with --set).")
     if args.dense_depth and args.lidar == "off":
         print("Note: --dense-depth without --lidar validate estimates depth but cannot evaluate it.")
     return args
@@ -189,7 +219,8 @@ class Frame:
     pred: dict = None
     results: list = None
     lidar_uvz: tuple = None
-    lidar_scale: float = None
+    lidar_scale: float = None      # LiDAR / metric depth (after global alignment, if any)
+    ga: object = None              # GlobalAlignment
 
 
 @dataclass
@@ -197,8 +228,9 @@ class Totals:
     eval_counts: Counter = field(default_factory=Counter)
     global_factors: list = field(default_factory=list)  # per frame: filtered per-point factors
     lidar_scales: list = field(default_factory=list)    # per frame: LiDAR / metric median scale
-    dense: list = field(default_factory=list)           # per frame, at LiDAR pixels: base, LiDAR,
-                                                        # segment depth, source, label, global
+    ga: list = field(default_factory=list)              # per frame: global alignment summary
+    dense: list = field(default_factory=list)           # per frame, at LiDAR pixels: base, aligned,
+                                                        # LiDAR, segment depth, source, label, global
     seg_check: list = field(default_factory=list)       # per segment: factor vs LiDAR factor
     coverage: Counter = field(default_factory=Counter)
     saturation: Counter = field(default_factory=Counter)
@@ -221,6 +253,44 @@ def depth_metrics(pred, gt):
             "mae_m": round(float(np.mean(err)), 3),
             "rmse_m": round(float(np.sqrt(np.mean((pred - gt) ** 2))), 3),
             "delta_1_25": round(float(np.mean(r < 1.25)), 4)}
+
+
+def depth_metrics_by_bin(pred, gt):
+    out = {}
+    for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
+        upper = gt <= hi if hi == DENSE_EVAL_MAX_DEPTH else gt < hi
+        b = (gt >= lo) & upper
+        out[name] = depth_metrics(pred[b], gt[b]) if b.any() else None
+    return out
+
+
+def dense_lidar_eval_mask(z, u, v, base_depth, aligned_depth, metric_valid,
+                          max_depth=DENSE_EVAL_MAX_DEPTH):
+    """Select in-range LiDAR points with valid base and aligned depth at (u, v)."""
+    base = np.asarray(base_depth)[v, u]
+    aligned = np.asarray(aligned_depth)[v, u]
+    valid = np.asarray(metric_valid, dtype=bool)[v, u]
+    return ((z > 0) & (z <= max_depth) & valid
+            & np.isfinite(base) & (base > 0)
+            & np.isfinite(aligned) & (aligned > 0))
+
+
+def used_factors(assoc, cfg):
+    """Per-point factors as used by segment_dense_depth (same assignment and filter)."""
+    s = per_point_factors(assoc, cfg.seg_range_factor)[3]
+    return s[np.isfinite(s) & (s >= cfg.seg_factor_min) & (s <= cfg.seg_factor_max)]
+
+
+def _f(x, nd=3):
+    return "-" if x is None else f"{x:.{nd}f}"
+
+
+def _pct(x):
+    return "-" if x is None else f"{100 * x:+.1f}%"
+
+
+def _bias(x):
+    return "-" if x is None else f"{100 * (np.exp(x) - 1):+.1f}%"
 
 
 def _print_metrics(name, st):
@@ -251,30 +321,13 @@ def _print_vs_base(cmp, title):
             row(k, c)
 
 
-def depth_metrics_by_bin(pred, gt):
-    out = {}
-    for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
-        b = (gt >= lo) & (gt < hi)
-        out[name] = depth_metrics(pred[b], gt[b]) if b.any() else None
-    return out
-
-
-def used_factors(assoc, cfg):
-    """Per-point factors as used by segment_dense_depth (same assignment and filter)."""
-    s = per_point_factors(assoc, cfg.seg_range_factor)[3]
-    return s[np.isfinite(s) & (s >= cfg.seg_factor_min) & (s <= cfg.seg_factor_max)]
-
-
-def _f(x, nd=3):
-    return "-" if x is None else f"{x:.{nd}f}"
-
-
-def _pct(x):
-    return "-" if x is None else f"{100 * x:+.1f}%"
-
-
-def _bias(x):
-    return "-" if x is None else f"{100 * (np.exp(x) - 1):+.1f}%"
+def _print_overall(name, o):
+    if o:
+        print(f"{name}: AbsRel {o['base']['abs_rel']:.3f} -> {o['new']['abs_rel']:.3f} "
+              f"({_pct(o['rel_change_abs_rel'])}), MAE {o['base']['mae_m']:.2f} -> "
+              f"{o['new']['mae_m']:.2f} m, bias {_bias(o['base']['log_bias'])} -> "
+              f"{_bias(o['new']['log_bias'])}, better at {100 * o['win_rate']:.0f}% / worse at "
+              f"{100 * o['loss_rate']:.0f}% of LiDAR points")
 
 
 def _print_assoc(metrics, header):
@@ -288,6 +341,7 @@ def _print_assoc(metrics, header):
                      f"label acc {_f(s['label_accuracy'])}  clutter assigned "
                      f"{_f(s['clutter_assigned_rate'])}")
         print(line)
+
 
 def _print_bin_table(title, table, key, fmt):
     print(f"  {title}")
@@ -321,6 +375,43 @@ def _print_saturation(sat):
 # --------------------------------------------------------------------------- #
 # Steps
 # --------------------------------------------------------------------------- #
+def run_global_alignment(args, f, pts, id2label, totals):
+    """Align the metric depth with projected raw radar depth (before association).
+    Keeps the original in pred['metric_depth_raw']; pred['metric_depth'] becomes
+    the aligned depth used by every later step."""
+    pred, cfg = f.pred, args.assoc_cfg
+    raw = pred["metric_depth"]
+    pred["metric_depth_raw"] = raw
+
+    excl_labels = {l.lower() for l in getattr(cfg, "seg_exclude_labels", ("sky",))}
+    excl_ids = [s["id"] for s in pred["segments_info"]
+                if id2label[s["label_id"]].lower() in excl_labels]
+    exclude = np.isin(pred["seg_map"], excl_ids) if excl_ids else None
+
+    D, Z, _ = radar_samples(pts, f.cam, np.where(pred["metric_valid"], raw, np.nan), cfg,
+                            window=args.ga_window, exclude=exclude)
+    ga = fit_global_alignment(D, Z, args.global_align, args.ga_space,
+                              const_scale=args.ga_const_scale, min_points=args.ga_min_points)
+    f.ga = ga
+    if ga.method != "off":
+        aligned = ga.apply(raw).astype(np.float32)
+        pred["metric_depth"] = aligned
+        pred["metric_valid"] = pred["metric_valid"] & np.isfinite(aligned)
+
+    info = {**ga.to_dict(), **alignment_residuals(ga, D, Z)}
+    f.meta["global_alignment"] = info
+    totals.ga.append(info)
+    unit = "1/m" if ga.space == "inverse" else "m"
+    fac = ", ".join(f"{k} m {v}" for k, v in info["factor_at_m"].items())
+    res = ""
+    if info.get("rel_residual_before") is not None:
+        res = (f"; radar residual {100 * info['rel_residual_before']:.1f}% -> "
+               f"{_f(None if info.get('rel_residual_after') is None else 100 * info['rel_residual_after'], 1)}%")
+    print(f"Global alignment ({args.global_align} -> {ga.method}, {ga.space} space): "
+          f"{ga.n_points} radar samples, scale {ga.scale:.3f}, shift {ga.shift:+.3f} {unit}, "
+          f"{ga.n_inliers} inliers; factor {fac}{res}" + (f"  [{ga.note}]" if ga.note else ""))
+
+
 def run_lidar(f):
     pred = f.pred
     u, v, z = project_lidar(nusc, f.sample_token, f.cam_token)
@@ -337,7 +428,7 @@ def run_radar_heuristic(f, pts):
     proj = project_zero_elevation(pts, f.cam)
     if pred["metric_depth"] is not None:
         metric = np.where(pred["metric_valid"], pred["metric_depth"], np.inf)
-        source = "metric model (unscaled)"
+        source = "metric model" + (" (globally aligned)" if "metric_depth_raw" in pred else " (unscaled)")
     else:
         metric, source = None, "none (window search)"
     rep = add_radar_stats(f.results, pred["seg_map"], proj, f.cam.fy, metric)
@@ -348,7 +439,8 @@ def run_radar_heuristic(f, pts):
 
 
 def collect_range_points(f, assoc, status, totals):
-    """LiDAR and associated radar points for the depth-vs-range plot."""
+    """LiDAR and associated radar points for the depth-vs-range plot (metric depth
+    after global alignment, if enabled)."""
     lidar = None
     if f.lidar_uvz is not None:
         u, v, z = f.lidar_uvz
@@ -368,7 +460,8 @@ def collect_range_points(f, assoc, status, totals):
 
 def run_radar_cost(args, f, pts, totals):
     pred, cfg = f.pred, args.assoc_cfg
-    print("Radar association (range-azimuth cost matrix, metric depth):")
+    print("Radar association (range-azimuth cost matrix, metric depth"
+          + (", globally aligned" if f.ga is not None and f.ga.method != "off" else "") + "):")
     try:
         assoc = CostMatrixAssociator(pts, f.cam, pred["seg_map"], pred["metric_depth"],
                                      f.results, cfg, metric_valid=pred["metric_valid"])
@@ -431,9 +524,10 @@ def run_radar_cost(args, f, pts, totals):
 
 def run_dense_depth(args, f, assoc, sd, totals):
     """Report and evaluate the dense depth from per-segment radar factors, and
-    compare it with the base Depth Anything metric depth."""
+    compare it with the base Depth Anything depth and the globally aligned depth."""
     pred, cfg = f.pred, args.assoc_cfg
     sm = sd.summary()
+    aligned_on = f.ga is not None and f.ga.method != "off"
 
     for r in f.results:                                   # per-segment table entries
         sid = int(r["segment_id"])
@@ -444,25 +538,27 @@ def run_dense_depth(args, f, assoc, sd, totals):
     print(f"Dense depth: {sm['segments_with_radar']} segments calibrated by their own radar points"
           f" ({'-' if share is None else f'{100 * share:.1f}%'} of valid pixels); fallback factor "
           f"{sd.fallback_factor:.3f} ({sd.fallback_method}) elsewhere; global factor "
-          f"{sd.global_factor:.3f}")
+          f"{sd.global_factor:.3f}" + (" (relative to the aligned depth)" if aligned_on else ""))
     totals.coverage["own"] += int((sd.source == SOURCE_OWN).sum())
     totals.coverage["fallback"] += int((sd.source == SOURCE_FALLBACK).sum())
     if args.save_arrays:
         np.save(f.out_dir / f"{f.stem}_depth_segment.npy", sd.depth)
         np.save(f.out_dir / f"{f.stem}_range_segment.npy", range_map(sd.depth, f.cam))
         np.save(f.out_dir / f"{f.stem}_depth_source.npy", sd.source)
+        if aligned_on:
+            np.save(f.out_dir / f"{f.stem}_depth_aligned.npy", pred["metric_depth"])
     f.meta["dense_depth"] = sm
 
     out_png = f.out_dir / f"{f.stem}_dense_depth.png"
-    # md = np.where(pred["metric_valid"], pred["metric_depth"], np.nan).astype(float)  # base depth
-    md = pred["metric_depth"].astype(float)  # base depth
+    md = pred.get("metric_depth_raw", pred["metric_depth"]).astype(float)   # base Depth Anything
+    ma = pred["metric_depth"].astype(float)                                 # after global alignment
     if f.lidar_uvz is None:
         render_segment_depth(f.image, assoc, sd, out_png, base_depth=md,
                              max_depth=DENSE_EVAL_MAX_DEPTH)
         return
 
     u, v, z = f.lidar_uvz
-    raw = md[v, u]
+    raw, ali = md[v, u], ma[v, u]
     label_of = {int(r["segment_id"]): r["label"] for r in f.results}
     seg_ids_all = assoc.seg_map[v, u]
     labels_all = np.array([label_of.get(int(s_), "unlabelled") for s_ in seg_ids_all],
@@ -473,27 +569,37 @@ def run_dense_depth(args, f, assoc, sd, totals):
                            list(args.dense_depth_classes))
 
     in_range = (z > 0) & (z <= DENSE_EVAL_MAX_DEPTH)
+    metric_valid_at_lidar = pred["metric_valid"][v, u]
+    prediction_valid = (
+        metric_valid_at_lidar & np.isfinite(raw) & (raw > 0)
+        & np.isfinite(ali) & (ali > 0)
+    )
     for (lo, hi), name in zip(RANGE_BINS, BIN_NAMES):
-        b = class_ok & in_range & (z >= lo) & (z < hi)
+        upper = z <= hi if hi == DENSE_EVAL_MAX_DEPTH else z < hi
+        b = class_ok & in_range & (z >= lo) & upper
         totals.saturation[f"{name}|total"] += int(b.sum())
-        totals.saturation[f"{name}|valid"] += int((b & np.isfinite(raw)).sum())
+        totals.saturation[f"{name}|valid"] += int((b & prediction_valid).sum())
 
-    # Same LiDAR points for every map: in range, base valid, not in an excluded segment
-    visual_ok = in_range & np.isfinite(raw)
+    # Score the same in-range LiDAR points only where both metric maps are valid.
+    visual_ok = dense_lidar_eval_mask(
+        z, u, v, md, ma, pred["metric_valid"])
     ok = class_ok & visual_ok
-    pm, g = raw[ok], z[ok].astype(float)
+    pm, pa, g = raw[ok], ali[ok], z[ok].astype(float)
     dn, src = sd.depth[v, u][ok].astype(float), sd.source[v, u][ok]
     seg_ids, lab = seg_ids_all[ok], labels_all[ok]
     if args.dense_depth_classes and not ok.any():
         print(f"No LiDAR points found for dense-depth classes "
               f"{', '.join(sorted(args.dense_depth_classes))}.")
-    totals.dense.append({"pred": pm, "gt": g, "seg": dn, "src": src, "label": lab,
-                         "global": sd.global_factor * pm, "lidar_scale": f.lidar_scale})
+    totals.dense.append({"pred": pm, "aligned": pa, "aligned_on": aligned_on, "gt": g,
+                         "seg": dn, "src": src, "label": lab,
+                         "global": sd.global_factor * pa, "lidar_scale": f.lidar_scale})
 
-    maps = {"metric_unscaled": pm, "radar_segment": dn,
-            "radar_global_scale": sd.global_factor * pm}
+    maps = {"metric_unscaled": pm}
+    if aligned_on:
+        maps["radar_global_align"] = pa
+    maps.update(radar_segment=dn, radar_global_scale=sd.global_factor * pa)
     if f.lidar_scale is not None:
-        maps["oracle_lidar_scale"] = f.lidar_scale * pm
+        maps["oracle_lidar_scale"] = f.lidar_scale * pa
     class_note = (f", classes: {', '.join(sorted(args.dense_depth_classes))}"
                   if args.dense_depth_classes else "")
     print(f"Dense metric depth vs LiDAR (up to {DENSE_EVAL_MAX_DEPTH:.0f} m{class_note}):")
@@ -507,23 +613,26 @@ def run_dense_depth(args, f, assoc, sd, totals):
         _print_metrics(f"  radar_segment, {key} pixels", rep[f"radar_segment_{key}"])
     f.meta["dense_depth"]["lidar_comparison"] = rep
 
-    # Comparison with the base Depth Anything depth on the same LiDAR points
+    # Comparisons on the same LiDAR points
     cmp = compare_frame(pm, dn, g, src, lab)
-    o = cmp["overall"]
-    if o:
-        print(f"Radar-calibrated vs base Depth Anything: AbsRel {o['base']['abs_rel']:.3f} -> "
-              f"{o['new']['abs_rel']:.3f} ({_pct(o['rel_change_abs_rel'])}), "
-              f"bias {_bias(o['base']['log_bias'])} -> {_bias(o['new']['log_bias'])}, "
-              f"better at {100 * o['win_rate']:.0f}% / worse at {100 * o['loss_rate']:.0f}% "
-              f"of LiDAR points")
     f.meta["dense_depth"]["vs_base"] = cmp
-    save_json(per_segment(pm, dn, g, seg_ids, label_of, sd.factor_of, sd.fallback_factor),
+    if aligned_on:
+        _print_overall("Global alignment vs base Depth Anything",
+                       compare_frame(pm, pa, g)["overall"])
+        cmp_al = compare_frame(pa, dn, g, src, lab)
+        f.meta["dense_depth"]["vs_aligned"] = cmp_al
+        _print_overall("Radar per-segment vs global alignment", cmp_al["overall"])
+    _print_overall("Radar per-segment vs base Depth Anything", cmp["overall"])
+    save_json(per_segment(pm, dn, g, seg_ids, label_of, sd.factor_of, sd.fallback_factor,
+                          factor_ref=pa),
               f.out_dir / f"{f.stem}_depth_vs_base_segments.json")
 
-    # Validation: each segment's factor against its LiDAR factor (excluded segments skipped)
+    # Validation: each segment's factor against its LiDAR factor (relative to the
+    # depth the factors were estimated on, i.e. the aligned depth)
     excl = {l.lower() for l in getattr(cfg, "seg_exclude_labels", ())}
-    for sid, (lfac, n) in segment_lidar_factors(assoc.seg_map, md, u, v, z,
-                                                max_depth=DENSE_EVAL_MAX_DEPTH).items():
+    for sid, (lfac, n) in segment_lidar_factors(
+            assoc.seg_map, ma, u, v, z, max_depth=DENSE_EVAL_MAX_DEPTH,
+            metric_valid=pred["metric_valid"]).items():
         label = label_of.get(sid, "?")
         if label.lower() in excl:
             continue
@@ -547,7 +656,8 @@ def write_frame(args, f):
                 metric=has_metric, corrected=args.dense_depth, hide_labels=hide)
     mv = (f.meta.get("lidar_validation") or {}).get("metric_vs_lidar")
     if mv:
-        print(f"Metric vs LiDAR: AbsRel {mv['abs_rel']:.3f}, d<1.25 {mv['delta_1.25']:.3f}, "
+        kind = "Aligned metric" if f.ga is not None and f.ga.method != "off" else "Metric"
+        print(f"{kind} vs LiDAR: AbsRel {mv['abs_rel']:.3f}, d<1.25 {mv['delta_1.25']:.3f}, "
               f"median scale {mv['median_scale_gt_over_pred']:.3f} (n={mv['n']})")
 
     save_results(f.results, f.out_dir, f.stem)
@@ -560,13 +670,16 @@ def write_frame(args, f):
         if pred["raw_depth"] is not None:
             np.save(f.out_dir / f"{f.stem}_depth_raw.npy", pred["raw_depth"])
         if has_metric:
-            np.save(f.out_dir / f"{f.stem}_depth_metric.npy", pred["metric_depth"])
+            np.save(f.out_dir / f"{f.stem}_depth_metric.npy",
+                    pred.get("metric_depth_raw", pred["metric_depth"]))
 
 
 def write_aggregate(args, scene, n_frames, totals, out_dir):
     cfg = getattr(args, "assoc_cfg", AssocConfig())
     agg = {"frames": n_frames,
            "settings": {"set": args.set, "lidar": args.lidar,
+                        "global_align": getattr(args, "global_align", "off"),
+                        "ga_space": getattr(args, "ga_space", "depth"),
                         "dense_depth_classes": (sorted(args.dense_depth_classes)
                                                 if args.dense_depth_classes else None),
                         "assoc_only": getattr(args, "assoc_only", False),
@@ -574,6 +687,23 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
                         "assoc": {k: (sorted(v) if isinstance(v, frozenset) else v)
                                   for k, v in vars(cfg).items()}}}
     n_base = len(agg)
+
+    # ---- Global alignment (before association) ----
+    if totals.ga:
+        act = [g for g in totals.ga if g["method"] != "off"]
+        gaa = {"method": args.global_align, "space": args.ga_space,
+               "frames": len(totals.ga), "frames_aligned": len(act)}
+        if act:
+            sc = np.array([g["scale"] for g in act], float)
+            sh = np.array([g["shift"] for g in act], float)
+            gaa.update(scale_median=round(float(np.median(sc)), 4),
+                       scale_mean=round(float(np.mean(sc)), 4),      # use for --ga-const-scale
+                       shift_median=round(float(np.median(sh)), 5))
+            for k in ("rel_residual_before", "rel_residual_after"):
+                vals = [g[k] for g in act if g.get(k) is not None]
+                if vals:
+                    gaa[f"{k}_median"] = round(float(np.median(vals)), 4)
+        agg["global_alignment"] = gaa
 
     # ---- Global factor (single-scale baseline from the per-point factors) ----
     scene_factor = None
@@ -617,14 +747,17 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
         def cat(key):
             return np.concatenate([d[key] for d in totals.dense])
 
-        P, G, Dn, Src = cat("pred"), cat("gt"), cat("seg"), cat("src")
-        maps = {"metric_unscaled": P, "radar_segment": Dn,
-                "radar_global_scale_frame": cat("global")}
+        P, A, G, Dn, Src = cat("pred"), cat("aligned"), cat("gt"), cat("seg"), cat("src")
+        any_aligned = any(d["aligned_on"] for d in totals.dense)
+        maps = {"metric_unscaled": P}
+        if any_aligned:
+            maps["radar_global_align"] = A
+        maps.update({"radar_segment": Dn, "radar_global_scale_frame": cat("global")})
         if scene_factor is not None:
-            maps["radar_global_scale_scene"] = scene_factor * P
+            maps["radar_global_scale_scene"] = scene_factor * A
         if all(d["lidar_scale"] is not None for d in totals.dense):
             maps["oracle_lidar_scale_frame"] = np.concatenate(
-                [d["lidar_scale"] * d["pred"] for d in totals.dense])
+                [d["lidar_scale"] * d["aligned"] for d in totals.dense])
         agg["dense_depth"] = {k: depth_metrics(v, G) for k, v in maps.items()}
         agg["dense_depth_by_source"] = {
             name: {"share_of_lidar_points": round(float(b.mean()), 4),
@@ -636,6 +769,11 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
         agg["vs_base"] = compare_frame(P, Dn, G, Src, cat("label"))
         agg["vs_base"]["bootstrap_frames"] = bootstrap_delta(
             [(d["pred"], d["seg"], d["gt"]) for d in totals.dense])
+        if any_aligned:
+            agg["align_vs_base"] = compare_frame(P, A, G)
+            agg["vs_aligned"] = compare_frame(A, Dn, G, Src, cat("label"))
+            agg["vs_aligned"]["bootstrap_frames"] = bootstrap_delta(
+                [(d["aligned"], d["seg"], d["gt"]) for d in totals.dense])
 
     if totals.coverage:
         t = totals.coverage["own"] + totals.coverage["fallback"]
@@ -664,6 +802,17 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
 
     # ---- Print ----
     print(f"\nAggregate over {n_frames} keyframe(s) of {scene['name']}:")
+    gaa = agg.get("global_alignment")
+    if gaa:
+        msg = (f"  global alignment ({gaa['method']}, {gaa['space']} space): "
+               f"{gaa['frames_aligned']}/{gaa['frames']} frames aligned")
+        if gaa.get("frames_aligned"):
+            msg += (f", scale median {gaa['scale_median']:.3f} (mean {gaa['scale_mean']:.3f}), "
+                    f"shift median {gaa['shift_median']:+.3f}")
+            if "rel_residual_before_median" in gaa and "rel_residual_after_median" in gaa:
+                msg += (f"; radar residual {100 * gaa['rel_residual_before_median']:.1f}% -> "
+                        f"{100 * gaa['rel_residual_after_median']:.1f}%")
+        print(msg)
     if "association" in agg:
         _print_assoc(agg["association"], f"Association vs {agg['settings']['eval_gt']}")
     rng = agg.get("sensor_over_metric_by_sensor_depth")
@@ -682,11 +831,8 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
 
     if "dense_depth" in agg:
         share = agg.get("pixel_share_own_radar")
-        classes = agg["settings"]["dense_depth_classes"]
-        class_note = f", classes: {', '.join(classes)}" if classes else ""
         print(f"  Dense depth vs LiDAR (own radar factor on "
-              f"{'-' if share is None else f'{100 * share:.1f}%'} of valid pixels"
-              f"{class_note}):")
+              f"{'-' if share is None else f'{100 * share:.1f}%'} of valid pixels):")
         for m, o in agg["dense_depth"].items():
             _print_metrics(m, o)
         for name, by in agg["dense_depth_by_source"].items():
@@ -695,14 +841,19 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
                 if m != "share_of_lidar_points":
                     _print_metrics(m, o)
         _print_bin_table("AbsRel by true depth:", agg["dense_depth_by_true_depth"], "abs_rel", "{:.3f}")
-        if "vs_base" in agg:
-            _print_vs_base(agg["vs_base"], "Radar-calibrated vs base Depth Anything "
-                                           "(same LiDAR points):")
-            bs = agg["vs_base"].get("bootstrap_frames")
+        for key, title in (("vs_base", "Radar per-segment vs base Depth Anything"),
+                           ("vs_aligned", "Radar per-segment vs global alignment")):
+            if key not in agg:
+                continue
+            _print_vs_base(agg[key], f"{title} (same LiDAR points):")
+            bs = agg[key].get("bootstrap_frames")
             if bs:
                 print(f"    AbsRel change {bs['delta_abs_rel']:+.4f}, 95% interval over "
                       f"{bs['frames']} frames [{bs['ci95'][0]:+.4f}, {bs['ci95'][1]:+.4f}]; "
                       f"share of resamples not better {100 * bs['share_not_better']:.1f}%")
+        if "align_vs_base" in agg:
+            _print_overall("  Global alignment vs base Depth Anything",
+                           agg["align_vs_base"]["overall"])
     for src, c in agg.get("segment_factor_vs_lidar", {}).items():
         print(f"  segment factor vs LiDAR factor ({src}, {c['segments']} segments): "
               f"median difference {100 * c['median_rel_diff']:+.1f}%, "
@@ -727,6 +878,7 @@ def process_frame(args, pipeline, scene, tokens, idx, out_dir, totals):
     v_fov = 2 * np.degrees(np.arctan2(f.cam.height / 2, K[1, 1]))
     print(f"Horizontal FOV: {h_fov:.1f} deg, vertical FOV: {v_fov:.1f} deg")
 
+    # 1. Segmentation and depth, optional segment splitting
     f.pred = pipeline(image)
     if split_method != "off":
         n0 = len(f.pred["segments_info"])
@@ -737,16 +889,25 @@ def process_frame(args, pipeline, scene, tokens, idx, out_dir, totals):
         print(f"Split {', '.join(split_labels)}: {n0} -> "
               f"{len(f.pred['segments_info'])} segments")
 
+    # 2. Radar points and global alignment (before anything uses the metric depth)
+    pts = None
+    if args.radar != "off":
+        pts = load_radar_points(nusc, f.sample_token, cam_token, nsweeps=args.radar_sweeps,
+                                use_default_filters=not args.no_radar_filters)
+        if args.global_align != "off":
+            run_global_alignment(args, f, pts, pipeline.id2label, totals)
+
+    # 3. Segment statistics and LiDAR validation (on the aligned depth, if enabled)
     f.results = compute_segment_depths(
         f.pred["seg_map"], f.pred["segments_info"], pipeline.id2label, f.pred["closeness"],
         erosion_px=args.erosion, min_pixels=args.min_pixels,
-        metric_depth=f.pred["metric_depth"], metric_valid=f.pred["metric_valid"])
-
+        metric_depth=f.pred["metric_depth"], metric_valid=f.pred["metric_valid"],
+        stuff_classes=pipeline.stuff_classes)
     if args.lidar != "off":
         run_lidar(f)
-    if args.radar != "off" and f.results:
-        pts = load_radar_points(nusc, f.sample_token, cam_token, nsweeps=args.radar_sweeps,
-                                use_default_filters=not args.no_radar_filters)
+
+    # 4. Radar association and dense depth
+    if pts is not None and f.results:
         if args.radar == "heuristic":
             run_radar_heuristic(f, pts)
         else:

@@ -71,12 +71,15 @@ def paired_compare(base, new, gt, tie=1e-3):
             "median_rel_err_change": _rd(np.median(en - eb))}
 
 
-def per_segment(base, new, gt, seg_ids, label_of, factor_of, fallback, min_n=20):
+def per_segment(base, new, gt, seg_ids, label_of, factor_of, fallback, min_n=20,
+                factor_ref=None):
     """Per segment with at least min_n LiDAR points: base and new AbsRel and MAE,
-    the applied factor and the LiDAR factor (median LiDAR / base depth)."""
+    the applied factor and the LiDAR factor (median LiDAR / factor_ref depth;
+    factor_ref defaults to base, use the globally aligned depth if enabled)."""
+    ref = base if factor_ref is None else factor_ref
     rows = []
     for sid in np.unique(seg_ids):
-        m = (seg_ids == sid) & _valid(base, new, gt)
+        m = (seg_ids == sid) & _valid(base, new, gt, ref)
         if m.sum() < min_n:
             continue
         b, n, g = base[m], new[m], gt[m]
@@ -86,7 +89,7 @@ def per_segment(base, new, gt, seg_ids, label_of, factor_of, fallback, min_n=20)
                      "n_lidar": int(m.sum()),
                      "factor": _rd(factor_of.get(sid, fallback)),
                      "factor_source": "radar" if sid in factor_of else "fallback",
-                     "lidar_factor": _rd(np.median(g / b)),
+                     "lidar_factor": _rd(np.median(g / ref[m])),
                      "base_abs_rel": _rd(ab), "new_abs_rel": _rd(an),
                      "base_mae_m": _rd(np.mean(np.abs(b - g)), 3),
                      "new_mae_m": _rd(np.mean(np.abs(n - g)), 3),

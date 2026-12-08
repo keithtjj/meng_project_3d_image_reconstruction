@@ -43,7 +43,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 META_RE = re.compile(r"^(?P<scene>.+)_(?P<idx>\d{3})_(?P<cam>CAM_[A-Z_]+)_meta\.json$")
-BINS = ["0-10 m", "10-20 m", "20-40 m", "40-80 m"]
+BINS = ["0-10 m", "10-20 m", "20-30 m", "30-50 m"] 
 METHODS = {"metric_unscaled": "Base Depth Anything",
            "radar_global_scale": "Radar global factor",
            "radar_global_affine": "Radar global scale+shift",

@@ -200,10 +200,13 @@ def range_map(depth, cam):
     return (depth * np.sqrt(1.0 + rx ** 2 + ry ** 2)).astype(np.float32)
 
 
-def segment_lidar_factors(seg_map, metric_depth, u, v, z, min_points=5, max_depth=80.0):
+def segment_lidar_factors(seg_map, metric_depth, u, v, z, min_points=5, max_depth=80.0,
+                          metric_valid=None):
     """segment_id -> (median LiDAR / metric depth, LiDAR point count)."""
     d = metric_depth[v, u]
     ok = np.isfinite(d) & (d > 0) & (z > 0) & (z <= max_depth)
+    if metric_valid is not None:
+        ok &= np.asarray(metric_valid, dtype=bool)[v, u]
     sid, ratio = seg_map[v[ok], u[ok]], z[ok] / d[ok]
     out = {}
     for s_ in np.unique(sid):

@@ -9,8 +9,8 @@ Contents:
   * METRIC_SATURATION: fraction of a metric model's max_depth above which its
     output is treated as invalid (sky / beyond range).
   * RADAR_MAX_RANGE, METRIC_MAX_DEPTH: sensor and model range limits.
-  * Cityscapes "stuff" classes, used to fuse stuff regions during panoptic
-    post-processing and to label segments as stuff or thing.
+  * Dataset-specific "stuff" classes, used to fuse stuff regions during
+    panoptic post-processing and to label segments as stuff or thing.
   * RADAR_IGNORE: classes that are never candidate segments for radar points.
   * EXTENT: approximate maximum length of 'thing' classes (used by evaluation).
   * AssocConfig: settings for the range-azimuth radar association and the
@@ -22,10 +22,17 @@ from dataclasses import dataclass
 # --------------------------------------------------------------------------- #
 # Models
 # --------------------------------------------------------------------------- #
-SEG_MODEL_ID = "facebook/mask2former-swin-large-cityscapes-panoptic"
+MASK2FORMER_SEG_MODEL_ID = "facebook/mask2former-swin-large-cityscapes-panoptic"
+SEG_MODEL_ID = "shi-labs/oneformer_cityscapes_swin_large"
+SEG_MODEL_TYPE = "oneformer"
+SEG_MODEL_TYPES = ("mask2former", "oneformer")
+SEG_MODEL_IDS = {
+    "mask2former": MASK2FORMER_SEG_MODEL_ID,
+    "oneformer": SEG_MODEL_ID,
+}
 DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Large-hf"            # relative
-METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
-# METRIC_DEPTH_MODEL_ID = "apple/DepthPro-hf"
+# METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
+METRIC_DEPTH_MODEL_ID = "apple/DepthPro-hf"
 DEFAULT_MODELS_DIR = "models"
 METRIC_SATURATION = 0.98
 
@@ -43,8 +50,11 @@ CITYSCAPES_STUFF = frozenset({
     "road", "sidewalk", "building", "wall", "fence", "pole",
     "traffic light", "traffic sign", "vegetation", "terrain", "sky",
 })
+STUFF_CLASSES_BY_SEG_MODEL = {
+    "mask2former": CITYSCAPES_STUFF,
+    "oneformer": CITYSCAPES_STUFF,
+}
 RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain", "vegetation"})
-
 EXTENT = {  # approximate maximum length (m) of 'thing' classes
     "car": 5.5, "truck": 12.0, "bus": 14.0, "train": 30.0,
     "motorcycle": 2.5, "bicycle": 2.2, "rider": 2.2, "person": 1.2,
@@ -76,14 +86,14 @@ class AssocConfig:
     tau_rel: float = 0.05
     tau_az_deg: float = 1.0
     null_gate: float = 5.0
-    mode: str = "many_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
+    mode: str = "pixel_one_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
     # Stage 1: association scale (fixed by default)
     fit_scale: bool = False            # true: optimise a single scale jointly with the assignment
     scale_init: float = 1.0            # association scale when fit_scale is false
     scale_min: float = 0.3             # scale bounds (stage 1 grid and registration grid)
     scale_max: float = 3.0
     scale_grid: int = 121              # stage 1 J(s) grid
-    cost_curve: bool = True            # compute the stage 1 J(s) diagnostic curve
+    cost_curve: bool = False            # compute the stage 1 J(s) diagnostic curve
 
     # Dense depth from per-segment radar factors
     seg_min_points: int = 1            # radar points a segment needs for its own factor
@@ -98,7 +108,7 @@ class AssocConfig:
     seg_ransac_min_points: int = 3     # below this, the median is used
     seg_ransac_min_inliers: int = 2
     seg_ransac_min_share: float = 0.5  # consensus share needed for an own factor
-    seg_exclude_labels: frozenset = frozenset({"sky"})   # segments that get no depth
+    seg_exclude_labels: frozenset = frozenset({"sky"})
 
 
     @property

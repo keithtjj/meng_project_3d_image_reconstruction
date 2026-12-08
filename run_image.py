@@ -76,6 +76,7 @@ def main():
         pred["seg_map"], pred["segments_info"], pipeline.id2label, pred["closeness"],
         erosion_px=args.erosion, min_pixels=args.min_pixels,
         metric_depth=pred["metric_depth"], metric_valid=pred["metric_valid"],
+        stuff_classes=pipeline.stuff_classes,
     )
 
     print_table(results, metric=has_metric)

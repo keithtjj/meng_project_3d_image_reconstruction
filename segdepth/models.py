@@ -17,9 +17,26 @@ Functions:
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import transformers
 from transformers import AutoImageProcessor
+
+
+def segmentation_backend_classes(seg_model_type: str) -> tuple[Any, Any]:
+    """Return the model and processor classes for a supported backend."""
+    if seg_model_type == "mask2former":
+        from transformers import Mask2FormerForUniversalSegmentation
+
+        return Mask2FormerForUniversalSegmentation, AutoImageProcessor
+    if seg_model_type == "oneformer":
+        from transformers import OneFormerForUniversalSegmentation, OneFormerProcessor
+
+        return OneFormerForUniversalSegmentation, OneFormerProcessor
+    raise ValueError(
+        f"Unsupported segmentation model type {seg_model_type!r}; "
+        "choose 'mask2former' or 'oneformer'."
+    )
 
 
 def local_model_dir(models_dir: Path, model_id: str) -> Path:
@@ -38,7 +55,9 @@ def update_manifest(models_dir: Path, model_id: str, local_path: Path) -> None:
     manifest_path.write_text(json.dumps(data, indent=2))
 
 
-def load_model_and_processor(model_id: str, model_cls, models_dir, offline: bool = False):
+def load_model_and_processor(model_id: str, model_cls: Any, models_dir,
+                             offline: bool = False,
+                             processor_cls: Any = AutoImageProcessor) -> tuple[Any, Any]:
     """
     Return (processor, model). `model_id` may be a Hub ID or a path to an
     existing local model directory. With offline=True, never contact the Hub.
@@ -50,7 +69,7 @@ def load_model_and_processor(model_id: str, model_cls, models_dir, offline: bool
 
     if (local_path / "config.json").exists():
         print(f"  Loading local copy: {local_path}")
-        processor = AutoImageProcessor.from_pretrained(local_path, local_files_only=True)
+        processor = processor_cls.from_pretrained(local_path, local_files_only=True)
         model = model_cls.from_pretrained(local_path, local_files_only=True)
         return processor, model
 
@@ -61,7 +80,7 @@ def load_model_and_processor(model_id: str, model_cls, models_dir, offline: bool
         )
 
     print(f"  Downloading {model_id} from the Hugging Face Hub...")
-    processor = AutoImageProcessor.from_pretrained(model_id)
+    processor = processor_cls.from_pretrained(model_id)
     model = model_cls.from_pretrained(model_id)
 
     local_path.mkdir(parents=True, exist_ok=True)

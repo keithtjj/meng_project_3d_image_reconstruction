@@ -1,8 +1,8 @@
 """
 pipeline.py
 -----------
-PanopticDepthPipeline: loads Mask2Former (panoptic segmentation) and up to two
-depth models once, then runs them on any number of images.
+PanopticDepthPipeline: loads OneFormer or Mask2Former (panoptic segmentation)
+and up to two depth models once, then runs them on any number of images.
 
 Depth models:
   * relative  affine-invariant inverse depth, no scale.
@@ -31,13 +31,13 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForDepthEstimation, Mask2FormerForUniversalSegmentation
+from transformers import AutoModelForDepthEstimation
 
-from .config import (CITYSCAPES_STUFF, DEFAULT_MODELS_DIR, METRIC_DEPTH_MODEL_ID,
-                     METRIC_MAX_DEPTH, METRIC_SATURATION,
-                     SEG_MODEL_ID)
+from .config import (DEFAULT_MODELS_DIR, METRIC_DEPTH_MODEL_ID, METRIC_MAX_DEPTH,
+                     METRIC_SATURATION, SEG_MODEL_IDS, SEG_MODEL_TYPE,
+                     STUFF_CLASSES_BY_SEG_MODEL)
 from .depth_scale import inverse_depth_closeness
-from .models import load_model_and_processor
+from .models import load_model_and_processor, segmentation_backend_classes
 from .utils import get_device, normalise
 
 
@@ -72,20 +72,30 @@ class DepthEstimator:
 
 class PanopticDepthPipeline:
     def __init__(self, device=None, models_dir=DEFAULT_MODELS_DIR,
-                 seg_model_id=SEG_MODEL_ID, depth_model_id=None,
+                 seg_model_id=None, depth_model_id=None,
                  metric_model_id=METRIC_DEPTH_MODEL_ID, offline=False,
                  threshold=0.5, fuse_stuff=True,
-                 metric_saturation=METRIC_SATURATION):
+                 metric_saturation=METRIC_SATURATION,
+                 seg_model_type=SEG_MODEL_TYPE):
         if depth_model_id is None and metric_model_id is None:
             raise ValueError("At least one of the relative or metric depth models is required.")
         self.device = device or get_device()
         self.threshold = threshold
         self.metric_saturation = metric_saturation
         models_dir = Path(models_dir)
+        if seg_model_type not in STUFF_CLASSES_BY_SEG_MODEL:
+            segmentation_backend_classes(seg_model_type)
+        if seg_model_id is None:
+            seg_model_id = SEG_MODEL_IDS[seg_model_type]
+        self.stuff_classes = STUFF_CLASSES_BY_SEG_MODEL[seg_model_type]
+        self.seg_model_type = seg_model_type
 
         print("Loading segmentation model...")
-        self.seg_processor, self.seg_model = load_model_and_processor(
-            seg_model_id, Mask2FormerForUniversalSegmentation, models_dir, offline)
+        seg_model_cls, seg_processor_cls = segmentation_backend_classes(seg_model_type)
+        self.seg_processor, seg_model = load_model_and_processor(
+            seg_model_id, seg_model_cls, models_dir, offline,
+            processor_cls=seg_processor_cls)
+        self.seg_model: torch.nn.Module = seg_model
         self.seg_model.to(self.device).eval()
 
         self.relative = self.metric = None
@@ -103,15 +113,18 @@ class PanopticDepthPipeline:
                                  f"(detected type={self.metric.kind}).")
             print(f"  Metric depth validity range: up to {self.metric.max_depth:.0f} m")
 
-        self.id2label = {int(k): v for k, v in self.seg_model.config.id2label.items()}
+        self.id2label = {int(k): v for k, v in seg_model.config.id2label.items()}
         self.label_ids_to_fuse = (
-            {i for i, n in self.id2label.items() if n.lower() in CITYSCAPES_STUFF}
+            {i for i, n in self.id2label.items() if n.lower() in self.stuff_classes}
             if fuse_stuff else set()
         )
 
     @torch.inference_mode()
     def segment(self, image):
-        inputs = self.seg_processor(images=image, return_tensors="pt").to(self.device)
+        processor_args = {"images": image, "return_tensors": "pt"}
+        if self.seg_model_type == "oneformer":
+            processor_args["task_inputs"] = ["panoptic"]
+        inputs = self.seg_processor(**processor_args).to(self.device)
         outputs = self.seg_model(**inputs)
         result = self.seg_processor.post_process_panoptic_segmentation(
             outputs,

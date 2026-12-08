@@ -133,7 +133,8 @@ def main():
         results = compute_segment_depths(
             pred["seg_map"], pred["segments_info"], pipeline.id2label, pred["closeness"],
             erosion_px=args.erosion, min_pixels=args.min_pixels,
-            metric_depth=pred["metric_depth"], metric_valid=pred["metric_valid"]
+            metric_depth=pred["metric_depth"], metric_valid=pred["metric_valid"],
+            stuff_classes=pipeline.stuff_classes,
         )
 
         # 2. Radar loading + cost-matrix association + per-segment depth scaling
