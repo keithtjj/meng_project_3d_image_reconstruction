@@ -37,7 +37,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..config import AssocConfig
+from ..config import AssocConfig, EXTENT
 from ..utils import erode_mask
 
 NONE = -1
@@ -213,13 +213,30 @@ class CostMatrixAssociator:
         lut[self.ids] = np.arange(self.n)
         self.col_map = np.where(seg_map >= 0, lut[np.clip(seg_map, 0, None)], NONE)
 
-        # Eroded segment interiors
+        # Eroded segment interiors + upper-tail depth clipping on foreground objects
+        min_core_px = getattr(c, "min_core_pixels", 50)
+        max_tail_m = getattr(c, "max_tail_m", 2.0)
+
         self.depth_core = np.full(self.depth.shape, np.nan, dtype=np.float32)
-        for sid in self.ids:
+        for sid, label in zip(self.ids, self.labels):
             mask = seg_map == sid
-            core = erode_mask(mask, c.core_erosion_px)
-            if core.sum() < 10:
+            if not mask.any():
+                continue
+
+            # 1. Erode perimeter; fall back to uneroded mask for thin/small segments
+            core = erode_mask(mask, c.core_erosion_px) if c.core_erosion_px > 0 else mask
+            if core.sum() < min_core_px:
                 core = mask
+
+            # 2. Drop background depth specks bleeding through silhouettes/windows on "thing" classes
+            if label in EXTENT:
+                vals = self.depth[core & np.isfinite(self.depth)]
+                if vals.size >= 10:
+                    med = float(np.median(vals))
+                    mad = 1.4826 * float(np.median(np.abs(vals - med)))
+                    upper_bound = med + max(max_tail_m, 3.0 * mad)
+                    core = core & (self.depth <= upper_bound)
+
             self.depth_core[core] = self.depth[core]
 
         # Rows: radar points
@@ -453,6 +470,13 @@ class CostMatrixAssociator:
         """Second-best minus best log cost per point (unassigned counts as an option)."""
         g = self.cfg.null_gate if gate is None else gate
         opts = np.hstack([self.log_costs(s, range_factor), np.full((self.m, 1), g)])
+        
+        # Check if we have at least 2 options to compare
+        if opts.shape[1] < 2:
+            # If only 1 option exists (likely only 'unassigned'), margin is undefined or infinite
+            # Returning np.inf indicates no valid alternative assignment was available
+            return np.full(self.m, np.inf)
+            
         two = np.sort(opts, axis=1)[:, :2]
         return two[:, 1] - two[:, 0]
 

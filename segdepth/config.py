@@ -54,7 +54,7 @@ STUFF_CLASSES_BY_SEG_MODEL = {
     "mask2former": CITYSCAPES_STUFF,
     "oneformer": CITYSCAPES_STUFF,
 }
-RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain", "vegetation"})
+RADAR_IGNORE = frozenset({"sky", "road", "terrain", "vegetation"})
 EXTENT = {  # approximate maximum length (m) of 'thing' classes
     "car": 5.5, "truck": 12.0, "bus": 14.0, "train": 30.0,
     "motorcycle": 2.5, "bicycle": 2.2, "rider": 2.2, "person": 1.2,
@@ -80,6 +80,8 @@ class AssocConfig:
     exclude_classes: frozenset = RADAR_IGNORE
     core_erosion_px: int = 2           # eroded segment interiors (avoids depth bleeding at edges)
     min_window_pixels: int = 3         # sampled pixels a segment needs near a radar point
+    min_core_pixels: int = 50          # minimum pixels in a segment's eroded interior
+    max_tail_m: float = 2.0            # maximum allowed depth for the upper tail of "thing" classes
     # Cost: exp(|dr| / tau_r + |daz| / tau_az) at the closest surface pixel
     #   tau_r = tau_abs + tau_rel * range (m); unassigned cost exp(null_gate)
     tau_abs: float = 1.0
@@ -108,7 +110,7 @@ class AssocConfig:
     seg_ransac_min_points: int = 3     # below this, the median is used
     seg_ransac_min_inliers: int = 2
     seg_ransac_min_share: float = 0.5  # consensus share needed for an own factor
-    seg_exclude_labels: frozenset = frozenset({"sky"})
+    seg_exclude_labels: frozenset = frozenset() #{"sky"}
 
 
     @property

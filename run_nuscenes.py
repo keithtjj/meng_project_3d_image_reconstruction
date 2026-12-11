@@ -485,7 +485,7 @@ def run_radar_cost(args, f, pts, totals):
     # Per-segment radar factors (needed by the tables and figures below)
     sd = None
     if args.dense_depth:
-        sd = segment_dense_depth(assoc, pred["metric_depth"], pred["metric_valid"])
+        sd = segment_dense_depth(assoc, pred["metric_depth"], pred["metric_valid"], exclude_labels=[])
         assoc.annotate_results(factor_of=sd.factor_of, fallback=sd.fallback_factor)
     else:
         assoc.annotate_results()
