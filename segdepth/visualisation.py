@@ -159,47 +159,157 @@ def render_overview(image, seg_map, closeness, results, out_path: Path):
     plt.close(fig)
     print(f"Saved: {out_path}")
 
-
-def render_association(image, assoc, out_path: Path, confident=0.8, show_arcs=False):
+def render_association(image, assoc, out_path: Path, confident=0.8, show_arcs=False,
+                       show_segments=True, use_assoc_masks=True, seg_alpha=0.35,
+                       label_segments=True, label_min_pixels=300):
     """
     `assoc` is a fitted RadarSegmentAssociator.
 
-    Assigned points: a line from the zero-elevation projection (free end) to the
-    estimated reflection pixel (circle), i.e. the elevation correction implied by
-    the association. Green = posterior > `confident`, amber = uncertain.
-    Red crosses: clutter. Blue crosses: occluded.
-    show_arcs: also draw each point's arc of valid elevation hypotheses (grey),
-    at the centre azimuth sample, showing the full candidate region.
-    """
-    img = image.copy()
-    draw = ImageDraw.Draw(img)
-    geo, extra, sc = assoc.geo, assoc.extra, assoc.center
-    n_az, n_elev = assoc.cfg.n_az, assoc.cfg.n_elev
-    arc_idx = np.arange(n_elev) * n_az + n_az // 2      # centre-azimuth samples
+    Segments: candidate segments are tinted. Segments that received radar
+    points get a distinct colour; other candidates are grey. Excluded classes
+    (road, sky, ...) are untinted. Boundaries are white. With use_assoc_masks,
+    the grown masks actually used by the association are shown.
 
-    def cross(u, v, colour):
-        draw.line([(u - 4, v - 4), (u + 4, v + 4)], fill=colour, width=2)
-        draw.line([(u - 4, v + 4), (u + 4, v - 4)], fill=colour, width=2)
+    Points: circle = associated pixel (best sample on the assigned segment),
+    filled with that segment's colour; outline green if posterior > `confident`,
+    amber otherwise. The line runs from the zero-elevation projection (free end)
+    to the circle. Red crosses: clutter. Blue crosses: occluded.
+    show_arcs: grey arc of valid elevation hypotheses at the centre azimuth.
+    """
+    import matplotlib
+
+    img = np.asarray(image, dtype=np.float32) / 255.0
+    h, w = img.shape[:2]
+    geo, extra, sc, A = assoc.geo, assoc.extra, assoc.center, assoc.A
+    seg = assoc.seg_map_assoc if use_assoc_masks else assoc.seg_map
+
+    # Colours: one per segment with radar points, most points first
+    counts = {int(j): int(np.sum(A == j)) for j in assoc.cand_idx if np.any(A == j)}
+    cmap = matplotlib.colormaps["tab20"]
+    colour = {j: np.array(cmap(k % 20)[:3], dtype=np.float32)
+              for k, j in enumerate(sorted(counts, key=lambda j: -counts[j]))}
+    grey = np.array([0.55, 0.55, 0.55], dtype=np.float32)
+
+    out = img.copy()
+    if show_segments:
+        for j in assoc.cand_idx:
+            m = seg == assoc.ids[j]
+            if not m.any():
+                continue
+            a = seg_alpha if j in colour else 0.5 * seg_alpha
+            out[m] = (1 - a) * out[m] + a * colour.get(j, grey)
+        edges = np.zeros((h, w), dtype=bool)
+        edges[:, 1:] |= seg[:, 1:] != seg[:, :-1]
+        edges[1:, :] |= seg[1:, :] != seg[:-1, :]
+        out[edges] = 1.0
+
+    canvas = Image.fromarray((out.clip(0, 1) * 255).astype(np.uint8))
+    draw = ImageDraw.Draw(canvas)
+    font = load_font(max(11, w // 110))
+    pad = 2
+
+    def rgb(c):
+        return tuple(int(x * 255) for x in c)
+
+    def cross(u, v, col):
+        draw.line([(u - 4, v - 4), (u + 4, v + 4)], fill=col, width=2)
+        draw.line([(u - 4, v + 4), (u + 4, v - 4)], fill=col, width=2)
 
     if show_arcs:
-        for i in range(len(assoc.A)):
+        n_az, n_elev = assoc.cfg.n_az, assoc.cfg.n_elev
+        arc_idx = np.arange(n_elev) * n_az + n_az // 2
+        for i in range(len(A)):
             ok = geo["valid"][i, arc_idx]
             pts = list(zip(geo["u"][i, arc_idx][ok], geo["v"][i, arc_idx][ok]))
             if len(pts) >= 2:
                 draw.line(pts, fill=(170, 170, 170), width=1)
 
-    for i, j in enumerate(assoc.A):
+    for i, j in enumerate(A):
         u0, v0, ok0 = geo["u"][i, sc], geo["v"][i, sc], geo["valid"][i, sc]
         if j < assoc.M:
             s = extra["best"][i, j]
             u, v = geo["u"][i, s], geo["v"][i, s]
-            colour = (0, 230, 0) if assoc.post[i] > confident else (255, 190, 0)
+            edge = (0, 230, 0) if assoc.post[i] > confident else (255, 190, 0)
             if ok0:
-                draw.line([(u0, v0), (u, v)], fill=colour, width=1)
-            draw.ellipse([u - 4, v - 4, u + 4, v + 4], outline=colour, width=2)
+                draw.line([(u0, v0), (u, v)], fill=(255, 255, 255), width=1)
+            draw.ellipse([u - 5, v - 5, u + 5, v + 5],
+                         fill=rgb(colour.get(int(j), grey)), outline=edge, width=2)
         elif ok0:
             cross(u0, v0, (255, 40, 40) if j == assoc.CLUTTER else (120, 140, 255))
 
-    img.save(out_path)
+    # Labels on segments with radar points (original masks, so anchors stay inside)
+    if label_segments:
+        for j in sorted(counts, key=lambda j: counts[j]):     # most points drawn last (on top)
+            mask = assoc.seg_map == assoc.ids[j]
+            if mask.sum() < label_min_pixels:
+                continue
+            cx, cy = label_anchor(mask, assoc.results[j]["centroid_xy"])
+            text = f"{assoc.labels[j]} ({assoc.ids[j]}): {counts[j]} pts"
+            l, t, r, b = draw.textbbox((0, 0), text, font=font)
+            tw, th = r - l, b - t
+            x0 = int(np.clip(cx - tw / 2, pad, w - tw - pad))
+            y0 = int(np.clip(cy - th / 2, pad, h - th - pad))
+            draw.rectangle([x0 - pad, y0 - pad, x0 + tw + pad, y0 + th + pad],
+                           fill=(0, 0, 0), outline=rgb(colour[j]), width=2)
+            draw.text((x0 - l, y0 - t), text, fill="white", font=font)
+
+    # Legend
+    items = [("circle: associated pixel (fill = segment)", None),
+             ("green / amber outline: confident / uncertain", None),
+             ("line end: zero-elevation projection", None),
+             ("x", (255, 40, 40), "clutter"), ("x", (120, 140, 255), "occluded")]
+    y = 6
+    for it in items:
+        if it[1] is None:
+            draw.text((8, y), it[0], fill="white", font=font)
+        else:
+            cross(14, y + 7, it[1])
+            draw.text((26, y), it[2], fill="white", font=font)
+        y += getattr(font, "size", 12) + 4
+
+    canvas.save(out_path)
     print(f"Saved: {out_path}")
+
+# def render_association(image, assoc, out_path: Path, confident=0.8, show_arcs=False):
+#     """
+#     `assoc` is a fitted RadarSegmentAssociator.
+
+#     Assigned points: a line from the zero-elevation projection (free end) to the
+#     estimated reflection pixel (circle), i.e. the elevation correction implied by
+#     the association. Green = posterior > `confident`, amber = uncertain.
+#     Red crosses: clutter. Blue crosses: occluded.
+#     show_arcs: also draw each point's arc of valid elevation hypotheses (grey),
+#     at the centre azimuth sample, showing the full candidate region.
+#     """
+#     img = image.copy()
+#     draw = ImageDraw.Draw(img)
+#     geo, extra, sc = assoc.geo, assoc.extra, assoc.center
+#     n_az, n_elev = assoc.cfg.n_az, assoc.cfg.n_elev
+#     arc_idx = np.arange(n_elev) * n_az + n_az // 2      # centre-azimuth samples
+
+#     def cross(u, v, colour):
+#         draw.line([(u - 4, v - 4), (u + 4, v + 4)], fill=colour, width=2)
+#         draw.line([(u - 4, v + 4), (u + 4, v - 4)], fill=colour, width=2)
+
+#     if show_arcs:
+#         for i in range(len(assoc.A)):
+#             ok = geo["valid"][i, arc_idx]
+#             pts = list(zip(geo["u"][i, arc_idx][ok], geo["v"][i, arc_idx][ok]))
+#             if len(pts) >= 2:
+#                 draw.line(pts, fill=(170, 170, 170), width=1)
+
+#     for i, j in enumerate(assoc.A):
+#         u0, v0, ok0 = geo["u"][i, sc], geo["v"][i, sc], geo["valid"][i, sc]
+#         if j < assoc.M:
+#             s = extra["best"][i, j]
+#             u, v = geo["u"][i, s], geo["v"][i, s]
+#             colour = (0, 230, 0) if assoc.post[i] > confident else (255, 190, 0)
+#             if ok0:
+#                 draw.line([(u0, v0), (u, v)], fill=colour, width=1)
+#             draw.ellipse([u - 4, v - 4, u + 4, v + 4], outline=colour, width=2)
+#         elif ok0:
+#             cross(u0, v0, (255, 40, 40) if j == assoc.CLUTTER else (120, 140, 255))
+
+#     img.save(out_path)
+#     print(f"Saved: {out_path}")
 

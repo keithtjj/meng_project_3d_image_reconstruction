@@ -14,43 +14,52 @@ import csv
 import json
 from pathlib import Path
 
+def _num(x, nd=1):
+    return "-" if x is None else f"{x:.{nd}f}"
 
-def _fmt(x):
-    return "-" if x is None else f"{x:.1f}"
 
+def print_table(results, lidar=False, radar=False, metric=False, corrected=False,
+                hide_labels=("sky",)):
+    """Compact per-segment table.
 
-def print_table(results, lidar=False, radar=False, metric=False):
-    header = (f"{'Rank':>4}  {'ID':>3}  {'Label':<15} {'Type':<6} {'Pixels':>8}  "
-              f"{'RelDepth':>8}")
+    Columns: rank, ID, label, segment median metric depth (or relative depth if no
+    metric model), optional corrected depth, LiDAR median and point count, radar
+    point count, radar camera depth and metric depth at the matched pixels (the
+    last two are directly comparable). Segments with labels in hide_labels are
+    omitted.
+    """
+    hide = {h.lower() for h in hide_labels}
+    rows = [r for r in results if r["label"].lower() not in hide]
+
+    cols = [("#", 3, lambda r: str(r["depth_rank"])),
+            ("ID", 3, lambda r: str(r["segment_id"])),
+            ("Label", -14, lambda r: r["label"])]
     if metric:
-        header += f"  {'Metric m':>8}  {'P10-P90 m':>11}"
+        cols.append(("Metric m", 8, lambda r: "far" if r.get("metric_beyond_range")
+                     else _num(r.get("metric_median_m"))))
+    else:
+        cols.append(("RelDepth", 8, lambda r: f"{r['relative_depth']:.3f}"))
+    if corrected:
+        cols.append(("Corr. m", 7, lambda r: _num(r.get("metric_scaled_m"))))
     if lidar:
-        header += f"  {'LiDAR pts':>9}  {'LiDAR m':>8}  {'Est. m':>7}"
-        if metric:
-            header += f"  {'M-L m':>6}"
+        cols.append(("LiDAR m", 8, lambda r: _num(r.get("lidar_median_m"))))
+        cols.append(("n", 4, lambda r: str(r.get("lidar_points", 0))))
     if radar:
-        header += f"  {'Radar pts':>9}  {'Radar m':>8}  {'Speed':>6}  {'RCS':>6}"
+        cols.append(("Radar n", 7, lambda r: str(r.get("radar_points", 0))))
+        cols.append(("Radar m", 8, lambda r: _num(r.get("radar_median_m"))))
+        cols.append(("Met@R m", 8, lambda r: _num(r.get("radar_metric_m"))))
+
+    def cell(text, w):
+        return text.ljust(-w) if w < 0 else text.rjust(w)
+
+    header = "  ".join(cell(name, w) for name, w, _ in cols)
     print(header)
     print("-" * len(header))
+    for r in rows:
+        print("  ".join(cell(fn(r), w) for _, w, fn in cols))
+    if len(rows) < len(results):
+        print(f"({len(results) - len(rows)} segments of classes {sorted(hide)} not shown)")
 
-    for r in results:
-        line = (f"{r['depth_rank']:>4}  {r['segment_id']:>3}  {r['label']:<15} "
-                f"{r['category']:<6} {r['pixel_count']:>8}  {r['relative_depth']:>8.3f}")
-        if metric:
-            if r.get("metric_median_m") is not None:
-                spread = f"{r['metric_p10_m']:.1f}-{r['metric_p90_m']:.1f}"
-                line += f"  {r['metric_median_m']:>8.1f}  {spread:>11}"
-            else:
-                line += f"  {'far' if r.get('metric_beyond_range') else '-':>8}  {'':>11}"
-        if lidar:
-            line += (f"  {r.get('lidar_points', 0):>9}  {_fmt(r.get('lidar_median_m')):>8}  "
-                     f"{_fmt(r.get('est_depth_m')):>7}")
-            if metric:
-                line += f"  {_fmt(r.get('metric_err_m')):>6}"
-        if radar:
-            line += (f"  {r.get('radar_points', 0):>9}  {_fmt(r.get('radar_median_m')):>8}  "
-                     f"{_fmt(r.get('radar_speed_mps')):>6}  {_fmt(r.get('radar_rcs_dbsm')):>6}")
-        print(line)
 
 
 def save_json(obj, path: Path):

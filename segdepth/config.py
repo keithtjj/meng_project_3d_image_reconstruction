@@ -8,12 +8,13 @@ Contents:
     and the local model directory.
   * METRIC_SATURATION: fraction of a metric model's max_depth above which its
     output is treated as invalid (sky / beyond range).
-  * Cityscapes "stuff" classes, used to fuse stuff regions during panoptic
-    post-processing and to label segments as stuff or thing.
+  * RADAR_MAX_RANGE, METRIC_MAX_DEPTH: sensor and model range limits.
+  * Dataset-specific "stuff" classes, used to fuse stuff regions during
+    panoptic post-processing and to label segments as stuff or thing.
   * RADAR_IGNORE: classes that are never candidate segments for radar points.
-  * EXTENT: approximate maximum length of 'thing' classes, used by the
-    optional extent-consistency term in the radar association.
-  * AssocConfig: tunable parameters for the depth-only radar association.
+  * EXTENT: approximate maximum length of 'thing' classes (used by evaluation).
+  * AssocConfig: settings for the range-azimuth radar association and the
+    depth correction fitted from it.
 """
 
 from dataclasses import dataclass
@@ -21,13 +22,26 @@ from dataclasses import dataclass
 # --------------------------------------------------------------------------- #
 # Models
 # --------------------------------------------------------------------------- #
-SEG_MODEL_ID = "facebook/mask2former-swin-large-cityscapes-panoptic"
+MASK2FORMER_SEG_MODEL_ID = "facebook/mask2former-swin-large-cityscapes-panoptic"
+SEG_MODEL_ID = "shi-labs/oneformer_cityscapes_swin_large"
+SEG_MODEL_TYPE = "oneformer"
+SEG_MODEL_TYPES = ("mask2former", "oneformer")
+SEG_MODEL_IDS = {
+    "mask2former": MASK2FORMER_SEG_MODEL_ID,
+    "oneformer": SEG_MODEL_ID,
+}
 DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Large-hf"            # relative
-METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
-# Alternatives: ...-Metric-Outdoor-Small-hf / -Base-hf (max 80 m),
-#               ...-Metric-Indoor-*-hf (max 20 m)
+# METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
+METRIC_DEPTH_MODEL_ID = "apple/DepthPro-hf"
 DEFAULT_MODELS_DIR = "models"
 METRIC_SATURATION = 0.98
+
+# --------------------------------------------------------------------------- #
+# Sensor and model ranges
+# --------------------------------------------------------------------------- #
+RADAR_MAX_RANGE = 70.0   # m, Continental ARS 408-21 far-range limit (nuScenes paper: returns up to ~200 m)
+METRIC_MAX_DEPTH = 80.0   # m, project cutoff used for metric-depth validity and normalization
+                          # Depth Anything V2 outdoor metric models (indoor models: 20 m)
 
 # --------------------------------------------------------------------------- #
 # Classes
@@ -36,8 +50,11 @@ CITYSCAPES_STUFF = frozenset({
     "road", "sidewalk", "building", "wall", "fence", "pole",
     "traffic light", "traffic sign", "vegetation", "terrain", "sky",
 })
-RADAR_IGNORE = frozenset({"sky", "road", "sidewalk", "terrain"})
-
+STUFF_CLASSES_BY_SEG_MODEL = {
+    "mask2former": CITYSCAPES_STUFF,
+    "oneformer": CITYSCAPES_STUFF,
+}
+RADAR_IGNORE = frozenset({"sky", "road", "terrain", "vegetation"})
 EXTENT = {  # approximate maximum length (m) of 'thing' classes
     "car": 5.5, "truck": 12.0, "bus": 14.0, "train": 30.0,
     "motorcycle": 2.5, "bicycle": 2.2, "rider": 2.2, "person": 1.2,
@@ -45,66 +62,59 @@ EXTENT = {  # approximate maximum length (m) of 'thing' classes
 
 
 # --------------------------------------------------------------------------- #
-# Depth-only association settings
+# Range-azimuth cost-matrix association and depth correction
 # --------------------------------------------------------------------------- #
 @dataclass
 class AssocConfig:
-    # Elevation / azimuth hypotheses (odd counts so a centre sample exists)
-    beam_half_elev_deg: float = 10.0   # check against the ARS 408 datasheet
-    n_elev: int = 25
-    az_sigma_deg: float = 0.6
-    n_az: int = 5
-    h_min: float = -0.3                # plausible reflection height above ground (m)
-    h_max: float = 4.0
-    max_range: float = 250.0
-    # Depth comparison
-    sigma_range: float = 0.4           # radar range noise (m)
-    sigma_inv_init: float = 0.01       # inverse-depth error of the depth map (1/m)
-    sigma_inv_bounds: tuple = (0.005, 0.05)
-    outlier_eps: float = 0.05
-    occlusion_rel: float = 0.25        # occluded if map depth < radar depth by this fraction
-    occlusion_abs: float = 2.0         # ... and by at least this many metres
-    # Candidate segments and boundary robustness
+    # Radar beam and candidate pixels
+    beam_half_elev_deg: float = 10.0   # vertical beam half-width; pixels outside it are infeasible
+    window_margin_px: int = 3          # extra pixels around the projected search window
+    pixel_stride: int = 3              # candidate pixels sampled every k rows and columns
+    min_range: float = 1.0             # minimum camera depth of a radar point (m)
+    # Radar points beyond max_range are excluded from association.
+    max_range: float = RADAR_MAX_RANGE
+    # Nominal metric-depth validity range; does not gate radar association.
+    metric_max_depth: float = METRIC_MAX_DEPTH
+    depth_saturation: float = METRIC_SATURATION
+    # Candidate segments
     exclude_classes: frozenset = RADAR_IGNORE
-    profile_depth: bool = True         # per-column segment depth + grown masks
-    mask_dilate_px: int = 6
-    profile_erode_px: int = 3
-    # Extent consistency (geometric coupling between points on one object)
-    use_extent: bool = True
-    sigma_extent: float = 0.5
-    # Null hypotheses
-    rho_clutter: float = 0.05
-    rho_occluded: float = 0.3
-    # Parameter priors
-    sigma_closeness: float = 0.03
-    ground_weight: float = 50.0        # total weight of ground-plane anchors
-    sigma_yaw_deg: float = 0.5
-    yaw_steps_deg: tuple = (-0.5, -0.2, 0.2, 0.5)
-    # Parameter search (pattern search: step halves when no move improves E)
-    yaw_step_init_deg: float = 0.5
-    yaw_step_min_deg: float = 0.02
-    scale_step_init: float = 0.05      # step in log(a), i.e. about 5% scale change
-    shift_step_init: float = 0.02      # step in b (closeness units)
-    scale_step_min: float = 0.002
-    # Which parameters the optimiser may refit
-    fit_depth_scale: bool = True
-    fit_sigma: bool = False            # refitting to own assignments causes overconfidence
-    fit_yaw: bool = True
-    # Optimisation
-    cand_margin: float = 25.0          # only consider hypotheses within this many nats
-    max_iter: int = 40
-    min_iter: int = 1
-    icm_max_sweeps: int = 10
-    seed: int = 0
+    core_erosion_px: int = 2           # eroded segment interiors (avoids depth bleeding at edges)
+    min_window_pixels: int = 3         # sampled pixels a segment needs near a radar point
+    min_core_pixels: int = 50          # minimum pixels in a segment's eroded interior
+    max_tail_m: float = 2.0            # maximum allowed depth for the upper tail of "thing" classes
+    # Cost: exp(|dr| / tau_r + |daz| / tau_az) at the closest surface pixel
+    #   tau_r = tau_abs + tau_rel * range (m); unassigned cost exp(null_gate)
+    tau_abs: float = 1.0
+    tau_rel: float = 0.05
+    tau_az_deg: float = 1.0
+    null_gate: float = 5.0
+    mode: str = "pixel_one_to_one"          # many_to_one | pixel_one_to_one (Hungarian, needs SciPy)
+    # Stage 1: association scale (fixed by default)
+    fit_scale: bool = False            # true: optimise a single scale jointly with the assignment
+    scale_init: float = 1.0            # association scale when fit_scale is false
+    scale_min: float = 0.3             # scale bounds (stage 1 grid and registration grid)
+    scale_max: float = 3.0
+    scale_grid: int = 121              # stage 1 J(s) grid
+    cost_curve: bool = False            # compute the stage 1 J(s) diagnostic curve
 
-    # Ordinal (relative-distance) consistency between points on different segments
-    use_ordinal: bool = True
-    ordinal_weight: float = 1.0        # lambda; 0 keeps the diagnostic but drops the term
-    ordinal_tau: float = 0.02          # softness of the order test (closeness units)
-    ordinal_eps: float = 0.1           # rate of depth-map ordering errors
-    ordinal_window_px: float = 150.0   # max column separation of a pair
-    ordinal_min_sep_abs: float = 1.0   # radar depths must differ by at least this (m) ...
-    ordinal_min_sep_rel: float = 0.1   # ... and by this fraction of the nearer depth
-    ordinal_adaptive: bool = True      # normalise differences by the radar-predicted separation
-    ordinal_tau_rel: float = 0.3       # softness in units of the predicted separation
+    # Dense depth from per-segment radar factors
+    seg_min_points: int = 1            # radar points a segment needs for its own factor
+    seg_range_factor: float = 1.0      # range tolerance multiplier of the assignment used
+                                       # (1 = stage 1 assignment; larger reduces gate truncation)
+    seg_fallback: str = "median"         # mean | weighted | median: factor for segments without radar
+    seg_factor_min: float = 0.3        # per-point factors outside this interval are discarded
+    seg_factor_max: float = 3.0
 
+    seg_estimator: str = "ransac"      # median | ransac
+    seg_ransac_tol: float = 0.08       # inlier tolerance in log factor
+    seg_ransac_min_points: int = 3     # below this, the median is used
+    seg_ransac_min_inliers: int = 2
+    seg_ransac_min_share: float = 0.5  # consensus share needed for an own factor
+    seg_exclude_labels: frozenset = frozenset() #{"sky"}
+
+
+    @property
+    def depth_cutoff(self):
+        """Legacy nominal metric depth cutoff (m).  Dense estimation includes
+        finite positive points beyond this cutoff."""
+        return self.metric_max_depth * self.depth_saturation

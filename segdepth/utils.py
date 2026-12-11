@@ -8,14 +8,14 @@ Functions:
   * free_memory  Release cached GPU memory.
   * load_image   Open an image file as RGB.
   * erode_mask / dilate_mask
-                 Binary morphology implemented with max-pooling, avoiding an
-                 OpenCV or SciPy dependency.
+                 Binary morphology implemented with SciPy ndimage filters.
   * normalise    Min-max scale an array to [0, 1].
+  * min_filter   Local minimum over a square window.
 """
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+from scipy import ndimage
 from PIL import Image
 
 
@@ -37,13 +37,13 @@ def load_image(path) -> Image.Image:
 
 
 def _pool(mask: np.ndarray, pixels: int, erode: bool) -> np.ndarray:
-    t = torch.from_numpy(mask.astype(np.float32))[None, None]
-    k = 2 * pixels + 1
     if erode:
-        out = -F.max_pool2d(-t, kernel_size=k, stride=1, padding=pixels)
+        out = ndimage.minimum_filter(mask, size=2 * pixels + 1,
+                                     mode="constant", cval=1)
     else:
-        out = F.max_pool2d(t, kernel_size=k, stride=1, padding=pixels)
-    return out[0, 0].numpy() > 0.5
+        out = ndimage.maximum_filter(mask, size=2 * pixels + 1,
+                                     mode="constant", cval=0)
+    return out > 0.5
 
 
 def erode_mask(mask: np.ndarray, pixels: int) -> np.ndarray:
@@ -60,3 +60,11 @@ def dilate_mask(mask: np.ndarray, pixels: int) -> np.ndarray:
 def normalise(x: np.ndarray) -> np.ndarray:
     lo, hi = float(x.min()), float(x.max())
     return (x - lo) / (hi - lo + 1e-8)
+
+
+def min_filter(grid: np.ndarray, pixels: int) -> np.ndarray:
+    """Minimum over a (2*pixels+1)^2 window. Border padding is ignored."""
+    if pixels <= 0:
+        return grid
+    return ndimage.minimum_filter(grid, size=2 * pixels + 1,
+                                  mode="constant", cval=np.inf)

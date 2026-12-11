@@ -2,7 +2,7 @@
 segdepth
 ========
 Panoptic segmentation (Mask2Former, Cityscapes) combined with Depth Anything V2
-depth estimation (relative and/or metric) to estimate the depth of each segment.
+relative or Depth Pro metric depth estimation to estimate segment depth.
 
 Core modules (no nuScenes dependency):
     config         Model IDs, class sets, association settings

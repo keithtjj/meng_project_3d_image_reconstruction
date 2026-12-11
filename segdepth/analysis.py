@@ -24,7 +24,8 @@ from .utils import erode_mask
 
 def compute_segment_depths(seg_map, segments_info, id2label, closeness,
                            erosion_px=2, min_pixels=50,
-                           metric_depth=None, metric_valid=None, min_valid_frac=0.5):
+                           metric_depth=None, metric_valid=None, min_valid_frac=0.5,
+                           stuff_classes=CITYSCAPES_STUFF):
     if metric_depth is not None and metric_valid is None:
         metric_valid = np.isfinite(metric_depth)
 
@@ -47,7 +48,7 @@ def compute_segment_depths(seg_map, segments_info, id2label, closeness,
         entry = {
             "segment_id": int(seg_id),
             "label": label,
-            "category": "stuff" if label.lower() in CITYSCAPES_STUFF else "thing",
+            "category": "stuff" if label.lower() in stuff_classes else "thing",
             "score": round(float(seg.get("score", float("nan"))), 4),
             "pixel_count": n_pixels,
             "median_closeness": round(median_c, 4),          # 1 = nearest

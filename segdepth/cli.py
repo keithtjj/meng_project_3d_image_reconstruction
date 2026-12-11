@@ -17,7 +17,8 @@ import argparse
 import difflib
 from dataclasses import fields
 
-from .config import DEFAULT_MODELS_DIR, DEPTH_MODEL_ID, METRIC_DEPTH_MODEL_ID, SEG_MODEL_ID
+from .config import (DEFAULT_MODELS_DIR, DEPTH_MODEL_ID, METRIC_DEPTH_MODEL_ID,
+                     SEG_MODEL_IDS, SEG_MODEL_TYPE, SEG_MODEL_TYPES)
 
 
 # --------------------------------------------------------------------------- #
@@ -25,14 +26,17 @@ from .config import DEFAULT_MODELS_DIR, DEPTH_MODEL_ID, METRIC_DEPTH_MODEL_ID, S
 # --------------------------------------------------------------------------- #
 def add_model_args(p):
     g = p.add_argument_group("models")
-    g.add_argument("--depth", choices=("relative", "metric", "both"), default="relative",
+    g.add_argument("--depth", choices=("relative", "metric", "both"), default="metric",
                    help="depth model(s) to run (default: %(default)s)")
     g.add_argument("--relative-model", default=DEPTH_MODEL_ID, metavar="ID",
                    help="relative depth model, Hub ID or local path")
     g.add_argument("--metric-model", default=METRIC_DEPTH_MODEL_ID, metavar="ID",
                    help="metric depth model, Hub ID or local path")
-    g.add_argument("--seg-model", default=SEG_MODEL_ID, metavar="ID",
-                   help="panoptic segmentation model, Hub ID or local path")
+    g.add_argument("--seg-model", default=None, metavar="ID",
+                   help="panoptic segmentation model, Hub ID or local path "
+                        "(default depends on --seg-model-type)")
+    g.add_argument("--seg-model-type", choices=SEG_MODEL_TYPES, default=SEG_MODEL_TYPE,
+                   help="segmentation architecture (default: %(default)s)")
     g.add_argument("--seg-threshold", type=float, default=0.5,
                    help="segment score threshold (default: %(default)s)")
     g.add_argument("--no-fuse-stuff", action="store_true",
@@ -49,12 +53,17 @@ def model_ids(args):
     return relative, metric
 
 
+def segmentation_model_id(args):
+    return args.seg_model or SEG_MODEL_IDS[args.seg_model_type]
+
+
 def build_pipeline(args):
     from .pipeline import PanopticDepthPipeline
 
     relative, metric = model_ids(args)
     pipeline = PanopticDepthPipeline(
-        models_dir=args.models_dir, seg_model_id=args.seg_model,
+        models_dir=args.models_dir, seg_model_id=segmentation_model_id(args),
+        seg_model_type=args.seg_model_type,
         depth_model_id=relative, metric_model_id=metric, offline=args.offline,
         threshold=args.seg_threshold, fuse_stuff=not args.no_fuse_stuff,
     )
@@ -63,11 +72,14 @@ def build_pipeline(args):
 
 
 def download_models(args):
-    from transformers import AutoModelForDepthEstimation, Mask2FormerForUniversalSegmentation
+    from transformers import AutoModelForDepthEstimation
 
-    from .models import load_model_and_processor
+    from .models import load_model_and_processor, segmentation_backend_classes
 
-    load_model_and_processor(args.seg_model, Mask2FormerForUniversalSegmentation, args.models_dir)
+    seg_model_cls, seg_processor_cls = segmentation_backend_classes(args.seg_model_type)
+    load_model_and_processor(
+        segmentation_model_id(args), seg_model_cls, args.models_dir,
+        processor_cls=seg_processor_cls)
     for model_id in model_ids(args):
         if model_id:
             load_model_and_processor(model_id, AutoModelForDepthEstimation, args.models_dir)
