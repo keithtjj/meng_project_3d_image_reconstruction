@@ -15,12 +15,17 @@ Pooling is exact for means (AbsRel, MAE, delta, win/loss rates; RMSE via mean
 square) and for association counts. Medians (log bias) are per frame only. MAE
 is left empty where any contributing frame lacks it (runs before MAE was added).
 
+The nesl_* tables use the protocol of Singh et al. instead: the per-frame metrics
+stored by run_nuscenes.py (MAE/RMSE in mm, iMAE/iRMSE in 1/km at 50, 70 and 80 m,
+raw single-sweep LiDAR) are averaged over frames, as in the nesl scorer.
+
 Outputs (in --out, default {results-dir}/report):
   tables   frames, scenes, methods, vs_base_by_depth, vs_base_by_source,
            vs_base_by_class, association, segments, segments_by_label,
-           saturation, bootstrap   (.csv, .md, optionally .tex)
+           saturation, bootstrap, nesl_methods, nesl_bootstrap, nesl_by_scene,
+           nesl_by_class, nesl_frames   (.csv, .md, optionally .tex)
   figures  fig_methods_by_scene, fig_frames, fig_depth_bins, fig_class_change,
-           fig_segment_factors, fig_global_factor, fig_association (.png)
+           fig_segment_factors, fig_global_factor, fig_association, fig_nesl, fig_nesl_class (.png)
   report.md
 
 Usage:
@@ -55,6 +60,18 @@ COLORS = {"metric_unscaled": "0.6", "radar_global_scale": "tab:orange",
           "radar_global_affine": "tab:purple", "radar_segment": "tab:blue",
           "oracle_lidar_scale": "tab:green"}
 METRIC_NAMES = {"abs_rel": "AbsRel", "mae_m": "MAE (m)"}
+
+# Singh et al. (nesl) protocol, as saved by segdepth/nusc/nesl_eval.py
+NESL_MAPS = {"mono": "Monocular (Depth Anything V2 metric)",
+             "global_align": "Global radar alignment",
+             "dense": "Radar dense depth (per-segment)"}
+NESL_COLORS = {"mono": "0.6", "global_align": "tab:purple", "dense": "tab:blue"}
+NESL_METRICS = {"mae_mm": "MAE (mm)", "rmse_mm": "RMSE (mm)",
+                "imae_inv_km": "iMAE (1/km)", "irmse_inv_km": "iRMSE (1/km)"}
+NESL_NOTE = ("Singh et al. (nesl) protocol: whole image, raw single-sweep LiDAR without "
+             "occlusion filtering, per-frame MAE/RMSE (mm) and iMAE/iRMSE (1/km) for LiDAR "
+             "depths below 50, 70 and 80 m, averaged over frames (not pooled over pixels). "
+             "Predictions are clipped as in the export scripts; NaN becomes the range limit.")
 
 
 # --------------------------------------------------------------------------- #
@@ -342,6 +359,211 @@ def saturation_table(root, camera, scenes):
 
 
 # --------------------------------------------------------------------------- #
+# Singh et al. protocol (per-frame metrics, mean over frames)
+# --------------------------------------------------------------------------- #
+def _range_sort(key):
+    return float(key[2:-1])                          # "0-50m" -> 50.0
+
+
+def nesl_items(frames):
+    """(frame, {map: {range: entry}}) for keyframes that carry nesl-protocol metrics."""
+    items = []
+    for f in frames:
+        maps = _frame_get(f, "dense_depth", "nesl_eval", "maps")
+        if maps:
+            items.append((f, maps))
+    return items
+
+
+def _nesl_ranges(items):
+    return sorted({k for _, maps in items for per in maps.values() for k in per}, key=_range_sort)
+
+
+def _nesl_entries(items, name, key):
+    return [maps[name][key] for _, maps in items
+            if key in maps.get(name, {}) and "mae_mm" in maps[name][key]]
+
+
+def nesl_table(frames):
+    """Mean over frames of the per-frame metrics, per range and map (the scorer's
+    summary), with the change relative to the monocular map."""
+    items = nesl_items(frames)
+    rows = []
+    for key in _nesl_ranges(items):
+        mono = None
+        for name, label in NESL_MAPS.items():
+            ents = _nesl_entries(items, name, key)
+            if not ents:
+                continue
+            row = {"range": key, "method": label, "frames": len(ents)}
+            for m in NESL_METRICS:
+                row[m] = float(np.mean([e[m] for e in ents]))
+            row["mae_m"], row["rmse_m"] = row["mae_mm"] / 1000.0, row["rmse_mm"] / 1000.0
+            if name == "mono":
+                mono = row
+            for m in NESL_METRICS:
+                row[f"{m}_vs_mono_pct"] = (None if name == "mono" or mono is None
+                                           else _change_pct(row[m], mono[m]))
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def nesl_by_scene(frames):
+    groups = {}
+    for f, _ in nesl_items(frames):
+        groups.setdefault(f["scene"], []).append(f)
+    if len(groups) < 2:
+        return pd.DataFrame()
+    tables = []
+    for scene, fs in groups.items():
+        t = nesl_table(fs)
+        if len(t):
+            t.insert(0, "scene", scene)
+            tables.append(t)
+    return pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+
+
+def nesl_frame_table(frames):
+    """One row per keyframe, like the scorer's per_frame_metrics.csv (wide)."""
+    rows = []
+    for f, maps in nesl_items(frames):
+        row = {"scene": f["scene"], "keyframe": f["idx"]}
+        for name, per in maps.items():
+            for key, e in per.items():
+                tag = key[2:]                                # "50m"
+                row.setdefault(f"n_gt_{tag}", e.get("n_gt"))
+                row[f"n_px_{name}_{tag}"] = e.get("n_pixels")
+                for m in NESL_METRICS:
+                    row[f"{m}_{name}_{tag}"] = e.get(m)
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(["scene", "keyframe"]).reset_index(drop=True)
+
+
+def nesl_bootstrap(frames, unit="frame", n_boot=5000, seed=0, base="mono", new="dense"):
+    """Change (new - base) of the mean per-frame metric, resampling frames or scenes.
+    Only frames where both maps have the metric are used."""
+    items = nesl_items(frames)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for key in _nesl_ranges(items):
+        for m, title in NESL_METRICS.items():
+            acc = {}
+            for f, maps in items:
+                eb, en = maps.get(base, {}).get(key), maps.get(new, {}).get(key)
+                if not eb or not en or m not in eb or m not in en:
+                    continue
+                if not (np.isfinite(eb[m]) and np.isfinite(en[m])):
+                    continue
+                a = acc.setdefault(f["scene"] if unit == "scene" else (f["scene"], f["idx"]),
+                                   [0, 0.0, 0.0])
+                a[0] += 1
+                a[1] += eb[m]
+                a[2] += en[m]
+            if len(acc) < 2:
+                continue
+            n, sb, sn = np.array(list(acc.values())).T
+            pick = rng.integers(0, len(n), (n_boot, len(n)))
+            d = (sn[pick].sum(1) - sb[pick].sum(1)) / n[pick].sum(1)
+            r = 100 * (sn[pick].sum(1) - sb[pick].sum(1)) / sb[pick].sum(1)
+            rows.append({"comparison": f"{new} vs {base}", "range": key, "metric": title,
+                         "unit": unit, "units": len(n), "frames": int(n.sum()),
+                         "base": sb.sum() / n.sum(), "new": sn.sum() / n.sum(),
+                         "delta": (sn.sum() - sb.sum()) / n.sum(),
+                         "ci95_low": np.percentile(d, 2.5), "ci95_high": np.percentile(d, 97.5),
+                         "change_pct": 100 * (sn.sum() - sb.sum()) / sb.sum(),
+                         "change_pct_ci95_low": np.percentile(r, 2.5),
+                         "change_pct_ci95_high": np.percentile(r, 97.5),
+                         "share_not_better": float(np.mean(d >= 0))})
+    return pd.DataFrame(rows)
+
+
+def nesl_class_table(frames, min_total_px=200, min_frame_px=10, base="mono", new="dense"):
+    """Monocular vs radar dense depth per segment class and range, in the layout of the
+    original by-class table. Frame mean of the per-frame class metrics (nesl protocol);
+    a class counts in a frame only with >= min_frame_px valid pixels in both maps and
+    must have >= min_total_px pixels in total."""
+    pairs = {}
+    for f in frames:
+        bc = _frame_get(f, "dense_depth", "nesl_eval", "by_class")
+        if not bc or base not in bc or new not in bc:
+            continue
+        for lab, per in bc[new].items():
+            for key, en in per.items():
+                eb = bc[base].get(lab, {}).get(key)
+                if not eb or "mae_mm" not in en or "mae_mm" not in eb:
+                    continue
+                if min(en["n_pixels"], eb["n_pixels"]) < min_frame_px:
+                    continue
+                pairs.setdefault((key, lab), []).append((eb, en))
+    rows = []
+    for (key, lab), ps in pairs.items():
+        n = int(sum(en["n_pixels"] for _, en in ps))
+        if n < min_total_px:
+            continue
+        row = {"range": key, "class": lab, "n": n, "frames": len(ps)}
+        for m in NESL_METRICS:
+            b = float(np.mean([eb[m] for eb, _ in ps]))
+            w = float(np.mean([en[m] for _, en in ps]))
+            row[f"{base}_{m}"], row[f"{new}_{m}"], row[f"{m}_change_pct"] = b, w, _change_pct(w, b)
+        row["frames_improved_pct"] = 100 * float(np.mean([en["mae_mm"] < eb["mae_mm"]
+                                                          for eb, en in ps]))
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["_k"] = df["range"].map(_range_sort)
+        df = df.sort_values(["_k", "n"], ascending=[True, False]).drop(columns="_k")
+        df = df.reset_index(drop=True)
+    return df
+ 
+ 
+def fig_nesl_class(df, metric="mae_mm"):
+    if df.empty:
+        return None
+    ranges = list(dict.fromkeys(df["range"]))
+    rows = int(df.groupby("range").size().max())
+    fig, axes = plt.subplots(1, len(ranges), figsize=(6.5 * len(ranges), max(3.5, 0.34 * rows + 1.6)),
+                             squeeze=False)
+    for ax, r in zip(axes[0], ranges):
+        d = df[df["range"] == r].sort_values(f"{metric}_change_pct")
+        ch = _f(d[f"{metric}_change_pct"])
+        ax.barh(d["class"], ch, color=["tab:blue" if c < 0 else "tab:red" for c in ch])
+        for y, row in enumerate(d.itertuples()):
+            c = getattr(row, f"{metric}_change_pct")
+            ax.text(c, y, f" {getattr(row, 'mono_' + metric):.0f}->{getattr(row, 'dense_' + metric):.0f}"
+                           f" (n={row.n})", va="center", ha="left" if c >= 0 else "right", fontsize=7)
+        ax.axvline(0, color="k", lw=1)
+        ax.set_xlabel(f"{NESL_METRICS[metric]} change vs monocular (%)")
+        ax.set_title(f"Per class, {r}")
+    return fig
+ 
+ 
+def fig_nesl(df):
+    if df.empty:
+        return None
+    ranges = list(dict.fromkeys(df["range"]))
+    labels = list(dict.fromkeys(df["method"]))
+    color = {NESL_MAPS[k]: c for k, c in NESL_COLORS.items()}
+    fig, axes = plt.subplots(1, len(NESL_METRICS), figsize=(4.6 * len(NESL_METRICS), 4.4),
+                             squeeze=False)
+    x, w = np.arange(len(ranges)), 0.8 / len(labels)
+    for ax, (m, title) in zip(axes[0], NESL_METRICS.items()):
+        for i, lab in enumerate(labels):
+            vals = []
+            for r in ranges:
+                s = df[(df["range"] == r) & (df["method"] == lab)]
+                vals.append(float(s[m].iloc[0]) if len(s) else np.nan)
+            ax.bar(x + (i - (len(labels) - 1) / 2) * w, vals, w, label=lab, color=color.get(lab))
+        ax.set_xticks(x)
+        ax.set_xticklabels(ranges)
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.3)
+    axes[0, 0].legend(fontsize=7)
+    return fig
+
+
+# --------------------------------------------------------------------------- #
 # Output helpers
 # --------------------------------------------------------------------------- #
 def to_markdown(df, nd=3):
@@ -598,6 +820,9 @@ def main():
     p.add_argument("--min-class-n", type=int, default=200,
                    help="minimum LiDAR points for a class row (default: %(default)s)")
     p.add_argument("--n-boot", type=int, default=5000)
+    p.add_argument("--nesl-class-min-px", type=int, default=10,
+                   help="a class counts in a frame (Singh et al. protocol) only with at least "
+                        "this many valid pixels (default: %(default)s)")
     a = p.parse_args()
 
     root = Path(a.results_dir)
@@ -628,6 +853,25 @@ def main():
     boot_df = pd.DataFrame([b for metric in ("abs_rel", "mae_m") for unit in ("frame", "scene")
                             if (b := bootstrap(frames, unit, metric, a.n_boot))])
 
+    nesl_df = nesl_table(frames)
+    nesl_class_df = nesl_class_table(frames, a.min_class_n, a.nesl_class_min_px)
+    if len(nesl_df):
+        nesl_boot_df = pd.concat(
+            [nesl_bootstrap(frames, unit, a.n_boot) for unit in ("frame", "scene")],
+            ignore_index=True)
+        rep.text(NESL_NOTE)
+        rep.table("nesl_methods", nesl_df,
+                  "Singh et al. protocol: mean of per-frame metrics, by range", nd=3)
+        rep.table("nesl_bootstrap", nesl_boot_df,
+                  "Singh et al. protocol: radar dense vs monocular, bootstrap intervals", nd=3)
+        rep.table("nesl_by_scene", nesl_by_scene(frames),
+                  "Singh et al. protocol: by scene", nd=3)
+        rep.table("nesl_by_class", nesl_class_df,
+                  f"Singh et al. protocol: monocular vs radar dense by class "
+                  f"(n >= {a.min_class_n} pixels; frames with >= {a.nesl_class_min_px} pixels)", nd=3)
+        rep.table("nesl_frames", nesl_frame_table(frames),
+                  "Singh et al. protocol: per keyframe", nd=3)
+
     rep.table("methods", methods_df, "Dense depth vs LiDAR, all keyframes")
     rep.table("bootstrap", boot_df, "Change vs base (AbsRel and MAE): bootstrap intervals", nd=4)
     rep.table("scenes", scenes_df, "Per scene")
@@ -640,6 +884,8 @@ def main():
     rep.table("saturation", sat_df, "LiDAR points excluded (base depth saturated or invalid)", nd=1)
     rep.table("frames", frames_df, "Per keyframe")
 
+    rep.figure(fig_nesl(nesl_df), "fig_nesl", "Singh et al. protocol by range")
+    rep.figure(fig_nesl_class(nesl_class_df), "fig_nesl_class", "Singh et al. protocol by class")
     rep.figure(fig_methods_by_scene(scenes_df), "fig_methods_by_scene", "AbsRel and MAE by scene")
     rep.figure(fig_frames(frames_df), "fig_frames", "Per-keyframe comparison")
     rep.figure(fig_depth_bins(bins_df, source_df), "fig_depth_bins",
@@ -657,6 +903,10 @@ def main():
         cols = ["true_depth", "n", "base_abs_rel", "new_abs_rel", "change_pct",
                 "base_mae_m", "new_mae_m", "mae_change_pct", "win_rate", "loss_rate"]
         print("\n" + to_markdown(bins_df[[c for c in cols if c in bins_df]]))
+    if len(nesl_df):
+        cols = ["range", "method", "frames", "mae_mm", "rmse_mm", "imae_inv_km", "irmse_inv_km"]
+        print("\nSingh et al. protocol (mean of per-frame metrics):\n"
+              + to_markdown(nesl_df[cols], 2))
     for b in boot_df.to_dict("records"):
         unit = "m" if b["metric"] == "mae_m" else ""
         print(f"\n{METRIC_NAMES[b['metric']]} change ({b['units']} {b['unit']}s): "

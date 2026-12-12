@@ -27,6 +27,13 @@ Per keyframe:
       --assoc-only       image overlay only (no cost curve or factor panels)
 A depth-vs-range plot (metric depth against LiDAR depth and against associated
 radar depth) is saved per keyframe and pooled over the scene.
+With --lidar validate --dense-depth, the base metric map, the (optional) globally
+aligned map and the radar dense map are also scored with the protocol of Singh et
+al. (nesl/radar-camera-fusion-depth): raw single-sweep LiDAR, per-frame MAE/RMSE
+(mm) and iMAE/iRMSE (1/km) at 50, 70 and 80 m, averaged over frames
+(segdepth/nusc/nesl_eval.py; saved under dense_depth.nesl_eval in *_meta.json
+and nesl_eval in *_aggregate.json), overall and per segment class. The original
+pooled evaluation (occlusion-filtered LiDAR, up to 50 m) is off unless --legacy-eval.
 
 Usage:
     python run_nuscenes.py --list-scenes
@@ -54,6 +61,9 @@ from segdepth.nusc.depth_compare import bootstrap_delta, compare_frame, per_segm
 from segdepth.nusc.global_align import (GA_METHODS, GA_SPACES, alignment_residuals,
                                         fit_global_alignment, radar_samples)
 from segdepth.nusc.lidar import add_lidar_stats, project_lidar
+from segdepth.nusc.nesl_eval import (add_nesl_args, evaluate_frame as nesl_evaluate_frame,
+                                     format_class_tables, format_nesl_table, mean_over_frames,
+                                     mean_over_frames_by_class, nesl_settings)
 from segdepth.nusc.radar_association import (NONE, RANGE_BINS, CostMatrixAssociator,
                                              ratio_by_range, render_association_figure,
                                              render_association_overlay, render_bev)
@@ -136,6 +146,7 @@ def parse_args():
                    help="override an AssocConfig field; repeatable")
 
     add_model_args(p)
+    add_nesl_args(p)
 
     g = p.add_argument_group("analysis")
     g.add_argument("--erosion", type=int, default=2, help="(default: %(default)s)")
@@ -200,6 +211,10 @@ def parse_args():
         print("Note: --global-align sets assoc.scale_init=1.0 (override with --set).")
     if args.dense_depth and args.lidar == "off":
         print("Note: --dense-depth without --lidar validate estimates depth but cannot evaluate it.")
+    try:
+        args.nesl = nesl_settings(args)      # None unless --lidar validate --dense-depth
+    except ValueError as e:
+        p.error(str(e))
     return args
 
 
@@ -236,6 +251,8 @@ class Totals:
     saturation: Counter = field(default_factory=Counter)
     range_lidar: list = field(default_factory=list)
     range_radar: list = field(default_factory=list)
+    nesl_class: list = field(default_factory=list)     # per frame: per-class metrics
+    nesl: list = field(default_factory=list)           # per frame: Singh et al. protocol metrics
 
 
 # --------------------------------------------------------------------------- #
@@ -557,6 +574,27 @@ def run_dense_depth(args, f, assoc, sd, totals):
                              max_depth=DENSE_EVAL_MAX_DEPTH)
         return
 
+    if not getattr(args, "legacy_eval", False):
+        # The original pooled evaluation (occlusion-filtered LiDAR, up to 50 m) is off;
+        # only the Singh et al. protocol is run. --legacy-eval brings the original back.
+        u, v, z = f.lidar_uvz
+        if getattr(args, "nesl", None):
+            ne = nesl_evaluate_frame(
+                nusc, f.sample_token, f.cam_token, args.nesl,
+                mono=md, dense=sd.depth, valid=pred["metric_valid"],
+                aligned=ma if aligned_on else None,
+                classes=(assoc.seg_map, {int(r["segment_id"]): r["label"] for r in f.results}))
+            f.meta["dense_depth"]["nesl_eval"] = ne
+            totals.nesl.append(ne["maps"])
+            totals.nesl_class.append(ne["by_class"])
+            print("Singh et al. protocol (this frame; whole image, raw single-sweep LiDAR):")
+            print(format_nesl_table(mean_over_frames([ne["maps"]])))
+        visual_ok = dense_lidar_eval_mask(z, u, v, md, ma, pred["metric_valid"])
+        render_segment_depth(f.image, assoc, sd, out_png,
+                             lidar_uvz=(u[visual_ok], v[visual_ok], z[visual_ok].astype(float)),
+                             base_depth=md, max_depth=DENSE_EVAL_MAX_DEPTH)
+        return
+ 
     u, v, z = f.lidar_uvz
     raw, ali = md[v, u], ma[v, u]
     label_of = {int(r["segment_id"]): r["label"] for r in f.results}
@@ -612,6 +650,20 @@ def run_dense_depth(args, f, assoc, sd, totals):
         rep[f"radar_segment_{key}"] = depth_metrics(dn[b], g[b])
         _print_metrics(f"  radar_segment, {key} pixels", rep[f"radar_segment_{key}"])
     f.meta["dense_depth"]["lidar_comparison"] = rep
+
+    if getattr(args, "nesl", None):
+        # Singh et al. protocol: whole image, raw single-sweep LiDAR (no occlusion filter),
+        # per-frame metrics at 50/70/80 m for the base metric map, the aligned map (if any)
+        # and the radar dense map. Independent of --dense-depth-classes.
+        ne = nesl_evaluate_frame(nusc, f.sample_token, f.cam_token, args.nesl,
+                                 mono=md, dense=sd.depth, valid=pred["metric_valid"],
+                                 aligned=ma if aligned_on else None,
+                                 classes=(assoc.seg_map, label_of))
+        f.meta["dense_depth"]["nesl_eval"] = ne
+        totals.nesl.append(ne["maps"])
+        totals.nesl_class.append(ne["by_class"])
+        print("Singh et al. protocol (this frame; whole image, raw single-sweep LiDAR):")
+        print(format_nesl_table(mean_over_frames([ne["maps"]])))
 
     # Comparisons on the same LiDAR points
     cmp = compare_frame(pm, dn, g, src, lab)
@@ -775,6 +827,12 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
             agg["vs_aligned"]["bootstrap_frames"] = bootstrap_delta(
                 [(d["aligned"], d["seg"], d["gt"]) for d in totals.dense])
 
+    if totals.nesl:
+        agg["nesl_eval"] = {"settings": args.nesl, "frames": len(totals.nesl),
+                            "maps": mean_over_frames(totals.nesl),
+                            "by_class": mean_over_frames_by_class(
+                                totals.nesl_class, args.nesl["class_min_px"])}
+
     if totals.coverage:
         t = totals.coverage["own"] + totals.coverage["fallback"]
         agg["pixel_share_own_radar"] = round(totals.coverage["own"] / t, 4) if t else None
@@ -854,6 +912,14 @@ def write_aggregate(args, scene, n_frames, totals, out_dir):
         if "align_vs_base" in agg:
             _print_overall("  Global alignment vs base Depth Anything",
                            agg["align_vs_base"]["overall"])
+    if "nesl_eval" in agg:
+        print(f"  Singh et al. protocol (whole image, raw single-sweep LiDAR; mean of per-frame "
+              f"metrics over {agg['nesl_eval']['frames']} frames):")
+        print(format_nesl_table(agg["nesl_eval"]["maps"]))
+        tbl = format_class_tables(agg["nesl_eval"]["by_class"])
+        if tbl:
+            print("  Per class, monocular vs radar dense (classes with >= 200 valid pixels):")
+            print(tbl)
     for src, c in agg.get("segment_factor_vs_lidar", {}).items():
         print(f"  segment factor vs LiDAR factor ({src}, {c['segments']} segments): "
               f"median difference {100 * c['median_rel_diff']:+.1f}%, "
