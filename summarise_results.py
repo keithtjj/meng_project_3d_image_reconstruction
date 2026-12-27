@@ -4,21 +4,21 @@ summarise_results.py
 --------------------
 Collects the JSON outputs of run_nuscenes.py and writes tables, figures and a
 Markdown report, pooled over all keyframes and scenes.
-
+ 
 Inputs (under --results-dir, one sub-folder per scene):
   {stem}_meta.json                      per keyframe (primary source)
   {scene}_{camera}_summary.json         per scene (fallback if no meta files)
   {stem}_depth_vs_base_segments.json    per keyframe, per segment
   {scene}_{camera}_aggregate.json       per scene (saturation)
-
+ 
 Pooling is exact for means (AbsRel, MAE, delta, win/loss rates; RMSE via mean
 square) and for association counts. Medians (log bias) are per frame only. MAE
 is left empty where any contributing frame lacks it (runs before MAE was added).
-
+ 
 The nesl_* tables use the protocol of Singh et al. instead: the per-frame metrics
 stored by run_nuscenes.py (MAE/RMSE in mm, iMAE/iRMSE in 1/km at 50, 70 and 80 m,
 raw single-sweep LiDAR) are averaged over frames, as in the nesl scorer.
-
+ 
 Outputs (in --out, default {results-dir}/report):
   tables   frames, scenes, methods, vs_base_by_depth, vs_base_by_source,
            vs_base_by_class, association, segments, segments_by_label,
@@ -27,26 +27,27 @@ Outputs (in --out, default {results-dir}/report):
   figures  fig_methods_by_scene, fig_frames, fig_depth_bins, fig_class_change,
            fig_segment_factors, fig_global_factor, fig_association, fig_nesl, fig_nesl_class (.png)
   report.md
-
+  per_frame_metrics.csv   one row per keyframe, for inspect_ui.py
+ 
 Usage:
   python summarise_results.py --results-dir results/nuscenes
   python summarise_results.py --results-dir results/nuscenes --scenes scene-0103 scene-0916 \\
       --formats csv md tex
 """
-
+ 
 import argparse
 import json
 import re
 from collections import Counter
 from pathlib import Path
-
+ 
 import matplotlib
-
+ 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-
+ 
 META_RE = re.compile(r"^(?P<scene>.+)_(?P<idx>\d{3})_(?P<cam>CAM_[A-Z_]+)_meta\.json$")
 BINS = ["0-10 m", "10-20 m", "20-30 m", "30-50 m"] 
 METHODS = {"metric_unscaled": "Base Depth Anything",
@@ -60,9 +61,9 @@ COLORS = {"metric_unscaled": "0.6", "radar_global_scale": "tab:orange",
           "radar_global_affine": "tab:purple", "radar_segment": "tab:blue",
           "oracle_lidar_scale": "tab:green"}
 METRIC_NAMES = {"abs_rel": "AbsRel", "mae_m": "MAE (m)"}
-
+ 
 # Singh et al. (nesl) protocol, as saved by segdepth/nusc/nesl_eval.py
-NESL_MAPS = {"mono": "Monocular (Depth Anything V2 metric)",
+NESL_MAPS = {"mono": "Monocular (DepthPro)",
              "global_align": "Global radar alignment",
              "dense": "Radar dense depth (per-segment)"}
 NESL_COLORS = {"mono": "0.6", "global_align": "tab:purple", "dense": "tab:blue"}
@@ -72,24 +73,24 @@ NESL_NOTE = ("Singh et al. (nesl) protocol: whole image, raw single-sweep LiDAR 
              "occlusion filtering, per-frame MAE/RMSE (mm) and iMAE/iRMSE (1/km) for LiDAR "
              "depths below 50, 70 and 80 m, averaged over frames (not pooled over pixels). "
              "Predictions are clipped as in the export scripts; NaN becomes the range limit.")
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Loading
 # --------------------------------------------------------------------------- #
 def _load(p):
     with open(p) as fh:
         return json.load(fh)
-
-
+ 
+ 
 def _get(d, *keys, default=None):
     for k in keys:
         if not isinstance(d, dict) or d.get(k) is None:
             return default
         d = d[k]
     return d
-
-
+ 
+ 
 def load_frames(root, camera, scenes=None):
     frames = []
     dirs = [root] if any(root.glob(f"*_{camera}_meta.json")) else \
@@ -114,12 +115,12 @@ def load_frames(root, camera, scenes=None):
                 frames.append({"scene": sdir.name, "idx": i, "stem": f"{sdir.name}_{i:03d}_{camera}",
                                "meta": meta, "segments": None})
     return frames
-
-
+ 
+ 
 def _frame_get(f, *keys):
     return _get(f["meta"], *keys)
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Pooling
 # --------------------------------------------------------------------------- #
@@ -130,8 +131,8 @@ def _wmean(items, w, key, square=False):
         return None
     v = np.array(vals, float)
     return float(np.sqrt(np.sum(w * v ** 2))) if square else float(np.sum(w * v))
-
-
+ 
+ 
 def pool_stats(items):
     """Exact pooling of {n, abs_rel, mae_m, rmse_m, delta_1_25} dicts."""
     items = [s for s in items if s and s.get("n") and s.get("abs_rel") is not None]
@@ -143,12 +144,12 @@ def pool_stats(items):
             "mae_m": _wmean(items, w, "mae_m"),
             "rmse_m": _wmean(items, w, "rmse_m", square=True),
             "delta_1_25": _wmean(items, w, "delta_1_25"), "frames": len(items)}
-
-
+ 
+ 
 def _change_pct(new, base):
     return None if new is None or base in (None, 0) else 100 * (new - base) / base
-
-
+ 
+ 
 def pool_paired(items):
     """Exact pooling of paired base/new comparisons (depth_compare.paired_compare)."""
     items = [c for c in items if c and c.get("n") and c.get("base") and c.get("new")]
@@ -166,8 +167,8 @@ def pool_paired(items):
             "base_rmse_m": b["rmse_m"], "new_rmse_m": nw["rmse_m"],
             "base_delta_1_25": b["delta_1_25"], "new_delta_1_25": nw["delta_1_25"],
             "win_rate": _wmean(items, w, "win_rate"), "loss_rate": _wmean(items, w, "loss_rate")}
-
-
+ 
+ 
 def summarise_counts(counts):
     ratio = lambda a, b: a / b if b else None
     rows = []
@@ -185,15 +186,15 @@ def summarise_counts(counts):
                        clutter_assigned_rate=ratio(c["bg_assigned"], c["n_bg"]))
         rows.append(row)
     return rows
-
-
+ 
+ 
 def sum_counts(frames):
     tot = Counter()
     for f in frames:
         tot.update(_frame_get(f, "radar_association", "evaluation", "counts") or {})
     return tot
-
-
+ 
+ 
 def bootstrap(frames, unit, metric="abs_rel", n_boot=5000, seed=0):
     """Change (new - base) of a mean metric (abs_rel or mae_m), resampling frames
     or whole scenes. Frames lacking the metric are skipped."""
@@ -224,15 +225,15 @@ def bootstrap(frames, unit, metric="abs_rel", n_boot=5000, seed=0):
             "change_pct_ci95_low": np.percentile(r, 2.5),
             "change_pct_ci95_high": np.percentile(r, 97.5),
             "share_not_better": float(np.mean(d >= 0))}
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Tables
 # --------------------------------------------------------------------------- #
 def _bias_pct(x):
     return None if x is None else 100 * (np.exp(x) - 1)
-
-
+ 
+ 
 def frame_table(frames):
     rows = []
     for f in frames:
@@ -263,8 +264,8 @@ def frame_table(frames):
         return pd.DataFrame()
     df = pd.DataFrame(rows).sort_values(["scene", "keyframe"]).reset_index(drop=True)
     return df.dropna(axis=1, how="all")                 # drop methods never computed
-
-
+ 
+ 
 def scene_table(frames):
     groups = {}
     for f in frames:
@@ -286,8 +287,8 @@ def scene_table(frames):
         row.update(assoc_recall=a.get("recall"), assoc_precision=a.get("precision"))
         rows.append(row)
     return pd.DataFrame(rows).dropna(axis=1, how="all")
-
-
+ 
+ 
 def methods_table(frames):
     rows = []
     for k, name in {**METHODS, **EXTRA}.items():
@@ -297,8 +298,8 @@ def methods_table(frames):
                          "mae_m": s["mae_m"], "rmse_m": s["rmse_m"],
                          "delta_1_25": s["delta_1_25"], "frames": s["frames"]})
     return pd.DataFrame(rows)
-
-
+ 
+ 
 def paired_table(frames, group, label, order=None, min_n=0):
     keys = order or sorted({k for f in frames
                             for k in (_frame_get(f, "dense_depth", "vs_base", group) or {})})
@@ -311,8 +312,8 @@ def paired_table(frames, group, label, order=None, min_n=0):
     if group == "by_class" and len(df):
         df = df.sort_values("n", ascending=False).reset_index(drop=True)
     return df
-
-
+ 
+ 
 def segment_frame(frames):
     rows = [{"scene": f["scene"], "keyframe": f["idx"], **r}
             for f in frames for r in (f["segments"] or [])]
@@ -322,8 +323,8 @@ def segment_frame(frames):
     df = df.dropna(subset=["factor", "lidar_factor"])
     df["factor_err"] = df["factor"] / df["lidar_factor"] - 1
     return df
-
-
+ 
+ 
 def segment_summary(seg, by):
     if seg.empty:
         return pd.DataFrame()
@@ -342,8 +343,8 @@ def segment_summary(seg, by):
         row["share_improved"] = float((g["change"] < 0).mean())
         rows.append(row)
     return pd.DataFrame(rows).sort_values("lidar_points", ascending=False).reset_index(drop=True)
-
-
+ 
+ 
 def saturation_table(root, camera, scenes):
     tot, val = Counter(), Counter()
     for p in list(root.glob(f"*_{camera}_aggregate.json")) + list(root.glob(f"*/*_{camera}_aggregate.json")):
@@ -356,15 +357,15 @@ def saturation_table(root, camera, scenes):
                 val[b] += t * (1 - fr)
     return pd.DataFrame([{"true_depth": b, "lidar_points": int(tot[b]),
                           "excluded_pct": 100 * (1 - val[b] / tot[b])} for b in BINS if tot[b]])
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Singh et al. protocol (per-frame metrics, mean over frames)
 # --------------------------------------------------------------------------- #
 def _range_sort(key):
     return float(key[2:-1])                          # "0-50m" -> 50.0
-
-
+ 
+ 
 def nesl_items(frames):
     """(frame, {map: {range: entry}}) for keyframes that carry nesl-protocol metrics."""
     items = []
@@ -373,17 +374,17 @@ def nesl_items(frames):
         if maps:
             items.append((f, maps))
     return items
-
-
+ 
+ 
 def _nesl_ranges(items):
     return sorted({k for _, maps in items for per in maps.values() for k in per}, key=_range_sort)
-
-
+ 
+ 
 def _nesl_entries(items, name, key):
     return [maps[name][key] for _, maps in items
             if key in maps.get(name, {}) and "mae_mm" in maps[name][key]]
-
-
+ 
+ 
 def nesl_table(frames):
     """Mean over frames of the per-frame metrics, per range and map (the scorer's
     summary), with the change relative to the monocular map."""
@@ -406,8 +407,8 @@ def nesl_table(frames):
                                            else _change_pct(row[m], mono[m]))
             rows.append(row)
     return pd.DataFrame(rows)
-
-
+ 
+ 
 def nesl_by_scene(frames):
     groups = {}
     for f, _ in nesl_items(frames):
@@ -421,8 +422,8 @@ def nesl_by_scene(frames):
             t.insert(0, "scene", scene)
             tables.append(t)
     return pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
-
-
+ 
+ 
 def nesl_frame_table(frames):
     """One row per keyframe, like the scorer's per_frame_metrics.csv (wide)."""
     rows = []
@@ -439,8 +440,8 @@ def nesl_frame_table(frames):
     if not rows:
         return pd.DataFrame()
     return pd.DataFrame(rows).sort_values(["scene", "keyframe"]).reset_index(drop=True)
-
-
+ 
+ 
 def nesl_bootstrap(frames, unit="frame", n_boot=5000, seed=0, base="mono", new="dense"):
     """Change (new - base) of the mean per-frame metric, resampling frames or scenes.
     Only frames where both maps have the metric are used."""
@@ -477,8 +478,8 @@ def nesl_bootstrap(frames, unit="frame", n_boot=5000, seed=0, base="mono", new="
                          "change_pct_ci95_high": np.percentile(r, 97.5),
                          "share_not_better": float(np.mean(d >= 0))})
     return pd.DataFrame(rows)
-
-
+ 
+ 
 def nesl_class_table(frames, min_total_px=200, min_frame_px=10, base="mono", new="dense"):
     """Monocular vs radar dense depth per segment class and range, in the layout of the
     original by-class table. Frame mean of the per-frame class metrics (nesl protocol);
@@ -561,8 +562,33 @@ def fig_nesl(df):
         ax.grid(axis="y", alpha=0.3)
     axes[0, 0].legend(fontsize=7)
     return fig
-
-
+ 
+ 
+# --------------------------------------------------------------------------- #
+# inspect_ui.py input
+# --------------------------------------------------------------------------- #
+def inspector_table(frames):
+    """One row per keyframe for inspect_ui.py. `stem` is the camera image's file
+    name without extension (how the UI finds the frame), not the results stem."""
+    rows, skipped = [], 0
+    for f in frames:
+        image = _frame_get(f, "image_file")
+        if not image:
+            skipped += 1
+            continue
+        rows.append({"frame_idx": f["idx"], "stem": Path(image.replace("\\", "/")).stem,
+                     "scene": f["scene"], "keyframe": f["idx"]})
+    if skipped:
+        print(f"  {skipped} keyframe(s) without image_file left out of per_frame_metrics.csv")
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    for extra in (nesl_frame_table(frames), frame_table(frames)):
+        if len(extra):
+            df = df.merge(extra, on=["scene", "keyframe"], how="left")
+    return df.sort_values(["scene", "keyframe"]).reset_index(drop=True)
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Output helpers
 # --------------------------------------------------------------------------- #
@@ -577,16 +603,16 @@ def to_markdown(df, nd=3):
     lines = ["| " + " | ".join(cols) + " |", "|" + "|".join("---" for _ in cols) + "|"]
     lines += ["| " + " | ".join(fmt(v) for v in r) + " |" for r in df.itertuples(index=False)]
     return "\n".join(lines)
-
-
+ 
+ 
 class Report:
     def __init__(self, out, formats):
         self.out, self.formats = out, formats
         self.md = ["# nuScenes results summary", ""]
-
+ 
     def text(self, s):
         self.md += [s, ""]
-
+ 
     def table(self, name, df, title, nd=3):
         if df is None or len(df) == 0:
             return
@@ -601,7 +627,7 @@ class Report:
             except Exception as e:                       # pandas >= 2 needs jinja2
                 print(f"  LaTeX for {name} skipped: {e}")
         self.md += [f"## {title}", "", to_markdown(df, nd), ""]
-
+ 
     def figure(self, fig, name, title):
         if fig is None:
             return
@@ -609,23 +635,23 @@ class Report:
         plt.close(fig)
         self.md += [f"## {title}", "", f"![{title}]({name}.png)", ""]
         print(f"  saved {name}.png")
-
+ 
     def write(self):
         (self.out / "report.md").write_text("\n".join(self.md))
         print("  saved report.md")
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Figures
 # --------------------------------------------------------------------------- #
 def _f(s):
     return pd.to_numeric(s, errors="coerce").astype(float)
-
-
+ 
+ 
 def _has(df, col):
     return col in df and _f(df[col]).notna().any()
-
-
+ 
+ 
 def fig_methods_by_scene(scenes):
     rows = [(p, n) for p, n in (("abs_rel", "AbsRel"), ("mae", "MAE (m)"))
             if any(_has(scenes, f"{p}_{k}") for k in METHODS)]
@@ -647,8 +673,8 @@ def fig_methods_by_scene(scenes):
         ax.legend(fontsize=8)
         ax.grid(axis="y", alpha=0.3)
     return fig
-
-
+ 
+ 
 def fig_frames(df):
     if df.empty or not _has(df, "abs_rel_radar_segment"):
         return None
@@ -678,8 +704,8 @@ def fig_frames(df):
     a2.set_title("Improvement against radar coverage")
     a2.grid(alpha=0.3)
     return fig
-
-
+ 
+ 
 def _paired_bars(ax, df, key, metric):
     """Base vs new bars of metric (abs_rel or mae_m) with the relative change."""
     b, n = _f(df[f"base_{metric}"]), _f(df[f"new_{metric}"])
@@ -697,8 +723,8 @@ def _paired_bars(ax, df, key, metric):
     top = np.nanmax(np.r_[b, n])
     ax.set_ylim(0, top * 1.3 if np.isfinite(top) and top > 0 else 1)
     ax.legend(fontsize=8)
-
-
+ 
+ 
 def fig_depth_bins(bins, source):
     if bins.empty:
         return None
@@ -713,8 +739,8 @@ def fig_depth_bins(bins, source):
             _paired_bars(axes[r, c], df, key, metric)
             axes[r, c].set_title(f"{METRIC_NAMES[metric]} {title}")
     return fig
-
-
+ 
+ 
 def fig_class_change(classes):
     if classes.empty:
         return None
@@ -731,8 +757,8 @@ def fig_class_change(classes):
     ax.set_xlabel("AbsRel change vs base (%)")
     ax.set_title("AbsRel change by segment class")
     return fig
-
-
+ 
+ 
 def fig_segment_factors(seg):
     if seg.empty:
         return None
@@ -761,8 +787,8 @@ def fig_segment_factors(seg):
     a2.set_title("Distribution of segment factor errors")
     a2.legend(fontsize=8)
     return fig
-
-
+ 
+ 
 def fig_global_factor(df):
     if df.empty or not _has(df, "lidar_scale"):
         return None
@@ -785,8 +811,8 @@ def fig_global_factor(df):
     ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
     return fig
-
-
+ 
+ 
 def fig_association(assoc):
     if assoc.empty:
         return None
@@ -804,8 +830,8 @@ def fig_association(assoc):
     ax.legend(fontsize=8)
     ax.grid(axis="y", alpha=0.3)
     return fig
-
-
+ 
+ 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -824,7 +850,7 @@ def main():
                    help="a class counts in a frame (Singh et al. protocol) only with at least "
                         "this many valid pixels (default: %(default)s)")
     a = p.parse_args()
-
+ 
     root = Path(a.results_dir)
     out = Path(a.out) if a.out else root / "report"
     out.mkdir(parents=True, exist_ok=True)
@@ -833,12 +859,12 @@ def main():
         raise SystemExit(f"no *_{a.camera}_meta.json or summary files found under {root}")
     n_scenes = len({f["scene"] for f in frames})
     print(f"Loaded {len(frames)} keyframes from {n_scenes} scene(s); writing to {out}")
-
+ 
     rep = Report(out, a.formats)
     rep.text(f"{len(frames)} keyframes, {n_scenes} scene(s), camera {a.camera}. "
              "Means (AbsRel, MAE, delta, win/loss) are pooled exactly over LiDAR points; "
              "bias is per keyframe only. MAE is empty where any frame predates it.")
-
+ 
     frames_df = frame_table(frames)
     scenes_df = scene_table(frames)
     methods_df = methods_table(frames)
@@ -852,7 +878,7 @@ def main():
     sat_df = saturation_table(root, a.camera, a.scenes)
     boot_df = pd.DataFrame([b for metric in ("abs_rel", "mae_m") for unit in ("frame", "scene")
                             if (b := bootstrap(frames, unit, metric, a.n_boot))])
-
+ 
     nesl_df = nesl_table(frames)
     nesl_class_df = nesl_class_table(frames, a.min_class_n, a.nesl_class_min_px)
     if len(nesl_df):
@@ -871,7 +897,7 @@ def main():
                   f"(n >= {a.min_class_n} pixels; frames with >= {a.nesl_class_min_px} pixels)", nd=3)
         rep.table("nesl_frames", nesl_frame_table(frames),
                   "Singh et al. protocol: per keyframe", nd=3)
-
+ 
     rep.table("methods", methods_df, "Dense depth vs LiDAR, all keyframes")
     rep.table("bootstrap", boot_df, "Change vs base (AbsRel and MAE): bootstrap intervals", nd=4)
     rep.table("scenes", scenes_df, "Per scene")
@@ -883,7 +909,7 @@ def main():
     rep.table("association", assoc_df, "Association vs ground truth (pooled counts)")
     rep.table("saturation", sat_df, "LiDAR points excluded (base depth saturated or invalid)", nd=1)
     rep.table("frames", frames_df, "Per keyframe")
-
+ 
     rep.figure(fig_nesl(nesl_df), "fig_nesl", "Singh et al. protocol by range")
     rep.figure(fig_nesl_class(nesl_class_df), "fig_nesl_class", "Singh et al. protocol by class")
     rep.figure(fig_methods_by_scene(scenes_df), "fig_methods_by_scene", "AbsRel and MAE by scene")
@@ -895,7 +921,14 @@ def main():
     rep.figure(fig_global_factor(frames_df), "fig_global_factor", "Radar factors vs LiDAR scale")
     rep.figure(fig_association(assoc_df), "fig_association", "Association")
     rep.write()
-
+ 
+    # Always CSV, whatever --formats says: this is what inspect_ui.py loads
+    ui_df = inspector_table(frames)
+    if len(ui_df):
+        ui_path = out / "per_frame_metrics.csv"
+        ui_df.to_csv(ui_path, index=False)
+        print(f"  saved {ui_path} (load with inspect_ui.py --csv)")
+ 
     # Console summary
     if len(methods_df):
         print("\n" + to_markdown(methods_df))
@@ -913,7 +946,8 @@ def main():
               f"{b['base']:.3f}{unit} -> {b['new']:.3f}{unit}, {b['delta']:+.4f} "
               f"[{b['ci95_low']:+.4f}, {b['ci95_high']:+.4f}], {b['change_pct']:+.1f}% "
               f"[{b['change_pct_ci95_low']:+.1f}%, {b['change_pct_ci95_high']:+.1f}%]")
-
-
+ 
+ 
 if __name__ == "__main__":
     main()
+ 

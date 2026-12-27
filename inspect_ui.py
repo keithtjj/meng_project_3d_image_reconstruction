@@ -3,9 +3,8 @@
 inspect_ui.py
 -------------
 Interactive web UI to inspect `per_frame_metrics.csv`, rerun the segdepth
-estimation pipeline on selected nuScenes keyframes, compare evaluation metrics,
-and explore 3D point clouds of the monocular depth, radar-adjusted depth,
-radar returns, and LiDAR ground truth.
+estimation pipeline on selected nuScenes keyframes, score with Singh et al.'s
+`nesl_eval` protocol (matching `run_nuscenes.py`), and explore 3D point clouds.
 
 Usage:
     python inspect_ui.py \
@@ -31,6 +30,13 @@ from segdepth.analysis import compute_segment_depths
 from segdepth.cli import add_model_args, apply_overrides, build_pipeline, model_ids
 from segdepth.config import AssocConfig
 from segdepth.nusc.lidar import project_lidar
+from segdepth.nusc.nesl_eval import (
+    DEFAULT_RANGES,
+    MAP_LABELS,
+    evaluate_frame as nesl_evaluate_frame,
+    mean_over_frames,
+    mean_over_frames_by_class,
+)
 from segdepth.nusc.radar_association import NONE, CostMatrixAssociator
 from segdepth.nusc.scenes import CAMERAS, load_camera_frame
 from segdepth.nusc.segment_depth import SOURCE_OWN, segment_dense_depth
@@ -39,7 +45,7 @@ from segdepth.segment_split import split_segments
 
 
 # ---------------------------------------------------------------------------
-# Helpers: nuScenes Lookup, Radar 3D Extraction & Evaluation
+# Helpers: nuScenes Lookup, Radar 3D Extraction & nesl_eval Formatting
 # ---------------------------------------------------------------------------
 
 def build_stem_lookup(nusc: NuScenes, channel: str) -> dict:
@@ -83,51 +89,67 @@ def extract_radar_camera_xyz(pts, assoc: CostMatrixAssociator | None, max_depth:
     }
 
 
-def compute_metrics_table(gt_depth: np.ndarray, mono_depth: np.ndarray,
-                          fused_depth: np.ndarray, ranges=(50.0, 70.0, 80.0)) -> pd.DataFrame:
-    """Computes MAE (mm), RMSE (mm), AbsRel, iMAE (1/km), iRMSE (1/km), and delta_1
-    for both unscaled monocular depth and radar-adjusted dense depth."""
-    rows = []
-    valid_gt = np.isfinite(gt_depth) & (gt_depth > 1e-3)
+def format_nesl_dataframes(ne: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Converts `nesl_evaluate_frame` output into overall and per-class DataFrames."""
+    summary = mean_over_frames([ne["maps"]])
+    overall_rows = []
+    ranges = sorted({k for per in summary.values() for k in per}, key=lambda k: float(k[2:-1]))
 
-    for max_d in ranges:
-        m = valid_gt & (gt_depth < max_d)
-        n_px = int(m.sum())
-        if n_px == 0:
-            rows.append({"Range": f"0-{int(max_d)}m", "Valid GT Px": 0})
-            continue
+    for r_key in ranges:
+        mono_mae = summary.get("mono", {}).get(r_key, {}).get("mae_mm")
+        for map_key, per in summary.items():
+            if r_key not in per:
+                continue
+            s = per[r_key]
+            n_px = ne["maps"].get(map_key, {}).get(r_key, {}).get("n_pixels", 0)
+            delta_str = "-"
+            if map_key != "mono" and mono_mae:
+                pct = 100.0 * (s["mae_mm"] - mono_mae) / mono_mae
+                delta_str = f"{pct:+.1f}%"
 
-        gt_v = gt_depth[m]
-        for label, pred in [("Monocular (Base)", mono_depth), ("Radar-Adjusted (Ours)", fused_depth)]:
-            p_clean = np.nan_to_num(pred, nan=max_d, posinf=max_d, neginf=1e-3)
-            p_v = np.clip(p_clean[m], 1e-3, max_d)
-
-            diff_m = p_v - gt_v
-            abs_m = np.abs(diff_m)
-            mae_mm = float(np.mean(abs_m) * 1000.0)
-            rmse_mm = float(np.sqrt(np.mean(diff_m ** 2)) * 1000.0)
-            abs_rel = float(np.mean(abs_m / gt_v))
-
-            inv_diff = np.abs((1000.0 / p_v) - (1000.0 / gt_v))
-            imae = float(np.mean(inv_diff))
-            irmse = float(np.sqrt(np.mean(inv_diff ** 2)))
-
-            ratio = np.maximum(gt_v / p_v, p_v / gt_v)
-            d1 = float(np.mean(ratio < 1.25) * 100.0)
-
-            rows.append({
-                "Range": f"0-{int(max_d)}m",
-                "Model": label,
-                "Valid GT Px": n_px,
-                "MAE (mm)": round(mae_mm, 2),
-                "RMSE (mm)": round(rmse_mm, 2),
-                "AbsRel": round(abs_rel, 4),
-                "iMAE (1/km)": round(imae, 3),
-                "iRMSE (1/km)": round(irmse, 3),
-                "delta_1 (%)": round(d1, 2),
+            overall_rows.append({
+                "Range": r_key,
+                "Map": MAP_LABELS.get(map_key, map_key),
+                "Valid Px": int(n_px),
+                "MAE (mm)": round(s["mae_mm"], 2),
+                "RMSE (mm)": round(s["rmse_mm"], 2),
+                "iMAE (1/km)": round(s["imae_inv_km"], 3),
+                "iRMSE (1/km)": round(s["irmse_inv_km"], 3),
+                "MAE (m)": round(s["mae_m"], 3),
+                "RMSE (m)": round(s["rmse_m"], 3),
+                "MAE vs Mono": delta_str,
             })
 
-    return pd.DataFrame(rows)
+    by_class = mean_over_frames_by_class([ne["by_class"]], min_px=1)
+    b_cls = by_class.get("mono", {})
+    n_cls = by_class.get("dense", {})
+    class_rows = []
+
+    for r_key in ranges:
+        for lab in sorted(set(b_cls.keys()) | set(n_cls.keys())):
+            sb = b_cls.get(lab, {}).get(r_key)
+            sn = n_cls.get(lab, {}).get(r_key)
+            if sb is None or sn is None:
+                continue
+            mae_chg = f"{100.0 * (sn['mae_mm'] - sb['mae_mm']) / sb['mae_mm']:+.1f}%" if sb["mae_mm"] else "-"
+            rmse_chg = f"{100.0 * (sn['rmse_mm'] - sb['rmse_mm']) / sb['rmse_mm']:+.1f}%" if sb["rmse_mm"] else "-"
+            class_rows.append({
+                "Range": r_key,
+                "Class": lab,
+                "Pixels": int(sn["n_pixels"]),
+                "Mono MAE (mm)": round(sb["mae_mm"], 1),
+                "Dense MAE (mm)": round(sn["mae_mm"], 1),
+                "MAE Change": mae_chg,
+                "Mono RMSE (mm)": round(sb["rmse_mm"], 1),
+                "Dense RMSE (mm)": round(sn["rmse_mm"], 1),
+                "RMSE Change": rmse_chg,
+            })
+
+    class_df = pd.DataFrame(class_rows)
+    if not class_df.empty:
+        class_df = class_df.sort_values(by=["Range", "Pixels"], ascending=[True, False]).reset_index(drop=True)
+
+    return pd.DataFrame(overall_rows), class_df
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +275,6 @@ def plot_radar_association(image_rgb: np.ndarray, seg_map: np.ndarray,
 # ---------------------------------------------------------------------------
 # 3D Point Cloud Back-Projection (Plotly)
 # ---------------------------------------------------------------------------
-
 def build_point_cloud_figure(
     image_rgb: np.ndarray,
     cam: CameraModel,
@@ -325,7 +346,7 @@ def build_point_cloud_figure(
             x=xl, y=zl, z=-yl,
             mode="markers",
             name="LiDAR Ground Truth",
-            marker=dict(size=2.2, color="black", opacity=0.8),
+            marker=dict(size=2.2, color="darkgoldenrod", opacity=0.8),
         ))
 
     if radar_3d is not None:
@@ -372,6 +393,57 @@ def build_point_cloud_figure(
     )
     return fig
 
+# ---------------------------------------------------------------------------
+# Scene Sorting / Filtering
+# ---------------------------------------------------------------------------
+
+ALL_SCENES = "All scenes"
+UNKNOWN_SCENE = "unknown"
+SORT_CSV = "CSV order"
+SORT_SCENE_ASC = "Scene (ascending)"
+SORT_SCENE_DESC = "Scene (descending)"
+
+
+def add_scene_column(df: pd.DataFrame, nusc, stem_to_sd: dict) -> pd.DataFrame:
+    """Adds a `scene` column by looking up each frame stem in nuScenes. Stems not
+    found keep the CSV's own `scene` value if it has one, else 'unknown'."""
+    if "stem" not in df.columns:
+        return df
+    names = []
+    old = df["scene"] if "scene" in df.columns else [None] * len(df)
+    for stem, previous in zip(df["stem"].astype(str), old):
+        sd = stem_to_sd.get(stem)
+        if sd is None:
+            names.append(UNKNOWN_SCENE if pd.isna(previous) else str(previous))
+            continue
+        sample = nusc.get("sample", sd["sample_token"])
+        names.append(nusc.get("scene", sample["scene_token"])["name"])
+    out = df.drop(columns="scene", errors="ignore")
+    out.insert(out.columns.get_loc("stem") + 1, "scene", names)
+    return out
+
+
+def view_by_scene(df: pd.DataFrame, stem_to_sd: dict, scene: str, order: str) -> pd.DataFrame:
+    """Filtered and sorted copy of `df`. Frames within a scene are in time order."""
+    if "scene" not in df.columns:
+        return df
+    view = df if scene in (None, ALL_SCENES) else df[df["scene"] == scene]
+    if order == SORT_CSV:
+        return view.reset_index(drop=True)
+    times = view["stem"].astype(str).map(lambda s: stem_to_sd.get(s, {}).get("timestamp", 0))
+    view = view.assign(_time=times).sort_values(
+        ["scene", "_time"], ascending=[order == SORT_SCENE_ASC, True], kind="stable")
+    return view.drop(columns="_time").reset_index(drop=True)
+
+
+def stem_list(df: pd.DataFrame) -> list:
+    return df["stem"].astype(str).tolist() if "stem" in df.columns else []
+
+
+def scene_choices(df: pd.DataFrame) -> list:
+    names = sorted(df["scene"].unique()) if "scene" in df.columns else []
+    return [ALL_SCENES, *names]
+
 
 # ---------------------------------------------------------------------------
 # Application State & Gradio Callbacks
@@ -384,7 +456,8 @@ class InspectorApp:
         self.nusc = NuScenes(version=args.version, dataroot=args.dataroot, verbose=False)
         self.stem_to_sd = build_stem_lookup(self.nusc, args.camera)
         self.pipeline = build_pipeline(args)
-        self.df = self._load_csv(args.csv)
+        self.df = add_scene_column(self._load_csv(args.csv), self.nusc, self.stem_to_sd)
+        self.view_df = self.df          # rows currently shown in the table
         self.last_run = {}
 
     @staticmethod
@@ -393,24 +466,42 @@ class InspectorApp:
             return pd.read_csv(csv_path)
         return pd.DataFrame(columns=["frame_idx", "stem", "mae_mm_50m", "rmse_mm_50m"])
 
-    def on_upload_csv(self, file_obj):
+    def on_upload_csv(self, file_obj, order: str):
         if file_obj is None:
-            return self.df, gr.update()
-        self.df = pd.read_csv(file_obj.name)
-        stems = self.df["stem"].astype(str).tolist() if "stem" in self.df.columns else []
-        return self.df, gr.update(choices=stems, value=stems[0] if stems else None)
+            return gr.update(), gr.update(), gr.update()
+        self.df = add_scene_column(pd.read_csv(file_obj.name), self.nusc, self.stem_to_sd)
+        self.view_df = view_by_scene(self.df, self.stem_to_sd, ALL_SCENES, order)
+        stems = stem_list(self.view_df)
+        return (
+            self.view_df,
+            gr.update(choices=stems, value=stems[0] if stems else None),
+            gr.update(choices=scene_choices(self.df), value=ALL_SCENES),
+        )
+
+    def on_view_change(self, scene: str, order: str, current_stem: str):
+        self.view_df = view_by_scene(self.df, self.stem_to_sd, scene, order)
+        stems = stem_list(self.view_df)
+        # Keep the selected frame if it is still visible
+        value = current_stem if current_stem in stems else (stems[0] if stems else None)
+        return self.view_df, gr.update(choices=stems, value=value)
 
     def on_select_row(self, evt: gr.SelectData):
-        if evt is None or self.df.empty:
+        view = self.view_df
+        if evt is None or view.empty or "stem" not in view.columns:
             return gr.update()
+        # row_value stays correct if the table was also sorted by a column header
+        row = getattr(evt, "row_value", None)
+        if row:
+            return str(row[view.columns.get_loc("stem")])
         row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-        if 0 <= row_idx < len(self.df) and "stem" in self.df.columns:
-            return str(self.df.iloc[row_idx]["stem"])
+        if 0 <= row_idx < len(view):
+            return str(view.iloc[row_idx]["stem"])
         return gr.update()
 
     def run_frame(self, stem: str, split_method: str, erosion_px: int,
                   radar_sweeps: int, front_radar_only: bool, max_depth: float,
-                  pc_mode: str, pc_stride: int, show_lidar_gt: bool, show_radar_pc: bool):
+                  intersect_only: bool, pc_mode: str, pc_stride: int,
+                  show_lidar_gt: bool, show_radar_pc: bool):
         stem = (stem or "").strip()
         if not stem:
             raise gr.Error("Please select or enter a frame stem first.")
@@ -428,13 +519,14 @@ class InspectorApp:
             if matches:
                 idx = int(self.df.loc[matches[0], "frame_idx"]) if "frame_idx" in self.df.columns else matches[0]
 
-        image, cam_token, _ = load_camera_frame(self.nusc, scene, sample_token, self.args.camera, idx)
+        image, cam_token, _ = load_camera_frame(self.nusc, scene, sample_token,
+                                                self.args.camera, idx)
         image_rgb = np.asarray(image)
         cam = CameraModel.from_nusc(self.nusc, cam_token)
 
         # 1. Monocular Depth + Panoptic Segmentation
         pred = self.pipeline(image)
-        split_labels = ["building, pole, traffic light, traffic sign"]
+        split_labels = ["building", "pole", "traffic light", "traffic sign"]
         if split_method != "off":
             kw = {"edge_thresh": 0.08} if split_method == "depth" else {}
             pred["seg_map"], pred["segments_info"] = split_segments(
@@ -468,7 +560,7 @@ class InspectorApp:
                     results, self.args.assoc_cfg, metric_valid=pred["metric_valid"]
                 )
                 assoc.fit(verbose=False)
-                sd = segment_dense_depth(assoc, pred["metric_depth"], pred["metric_valid"], exclude_labels=[])
+                sd = segment_dense_depth(assoc, pred["metric_depth"], pred["metric_valid"])
                 dense_depth = sd.depth
                 radar_mask = sd.source == SOURCE_OWN
             except ValueError:
@@ -481,17 +573,39 @@ class InspectorApp:
         mono_depth = np.clip(mono_depth, 1e-3, max_depth).astype(np.float32)
         dense_depth = np.clip(dense_depth, 1e-3, max_depth).astype(np.float32)
 
-        # 3. Ground-Truth LiDAR Projection & Live Evaluation
-        gt_map = np.zeros_like(dense_depth, dtype=np.float32)
+        # 3. Singh et al. (`nesl_eval`) Evaluation matching `run_nuscenes.py`
+        nesl_cfg = {
+            "ranges": list(DEFAULT_RANGES),
+            "min_depth": 0.0,
+            "clip": [1e-3, float(max_depth)],
+            "intersect_only": bool(intersect_only),
+            "class_min_px": 1,
+        }
+        label_of = {int(r["segment_id"]): r["label"] for r in results}
+
+        try:
+            ne = nesl_evaluate_frame(
+                self.nusc,
+                sample_token,
+                cam_token,
+                nesl_cfg,
+                mono=pred["metric_depth"],
+                dense=dense_depth,
+                valid=pred["metric_valid"],
+                aligned=None,
+                classes=(pred["seg_map"], label_of),
+            )
+            live_metrics_df, class_metrics_df = format_nesl_dataframes(ne)
+        except Exception:
+            live_metrics_df = pd.DataFrame()
+            class_metrics_df = pd.DataFrame()
+
+        # Raw single-sweep LiDAR points (no occlusion filter) for 3D viewer overlay
         gt_uvz = None
         try:
-            u_gt, v_gt, z_gt = project_lidar(self.nusc, sample_token, cam_token)
-            gt_map[v_gt, u_gt] = z_gt
-            gt_uvz = (u_gt, v_gt, z_gt)
+            gt_uvz = project_lidar(self.nusc, sample_token, cam_token, occlusion_filter=False)
         except Exception:
             gt_uvz = None
-
-        live_metrics_df = compute_metrics_table(gt_map, mono_depth, dense_depth)
 
         csv_row_df = pd.DataFrame()
         if not self.df.empty and "stem" in self.df.columns:
@@ -532,7 +646,10 @@ class InspectorApp:
             f"Scene: **{scene['name']}** | Sample Token: `{sample_token}` | "
             f"Radar-calibrated pixels: **{100.0 * radar_mask.mean():.1f}%**"
         )
-        return status, fig_seg, fig_mono, fig_assoc, fig_fused, live_metrics_df, csv_row_df, fig_pc
+        return (
+            status, fig_seg, fig_mono, fig_assoc, fig_fused,
+            live_metrics_df, class_metrics_df, csv_row_df, fig_pc
+        )
 
     def update_point_cloud_only(self, pc_mode: str, pc_stride: int,
                                 show_lidar_gt: bool, show_radar_pc: bool):
@@ -580,13 +697,21 @@ def parse_args():
 
 
 def build_ui(app: InspectorApp) -> gr.Blocks:
-    initial_stems = app.df["stem"].astype(str).tolist() if "stem" in app.df.columns else []
+    initial_stems = stem_list(app.df)
 
     with gr.Blocks(title="SegDepth Frame Inspector", theme=gr.themes.Soft()) as demo:
         gr.Markdown("## nuScenes Radar-Camera Depth Estimation Inspector")
 
         with gr.Row():
             with gr.Column(scale=2):
+                with gr.Row():
+                    scene_filter = gr.Dropdown(
+                        choices=scene_choices(app.df), value=ALL_SCENES, label="Filter by Scene",
+                    )
+                    scene_sort = gr.Dropdown(
+                        choices=[SORT_CSV, SORT_SCENE_ASC, SORT_SCENE_DESC],
+                        value=SORT_CSV, label="Sort",
+                    )
                 csv_table = gr.Dataframe(
                     value=app.df,
                     label="Per-Frame Evaluation Metrics (click any row to select frame)",
@@ -615,6 +740,7 @@ def build_ui(app: InspectorApp) -> gr.Blocks:
                     radar_sweeps = gr.Slider(1, 5, value=1, step=1, label="Radar Sweeps")
                 with gr.Row():
                     front_radar_only = gr.Checkbox(value=True, label="RADAR_FRONT Only")
+                    intersect_only = gr.Checkbox(value=False, label="Intersect Only (nesl)")
                     max_depth = gr.Number(value=80.0, label="Max Depth (m)")
 
                 run_btn = gr.Button("Run Estimation on Selected Frame", variant="primary")
@@ -631,8 +757,10 @@ def build_ui(app: InspectorApp) -> gr.Blocks:
                     plot_fused = gr.Plot(label="Final Radar-Adjusted Depth Map")
 
             with gr.Tab("Evaluation Results"):
-                gr.Markdown("### Live Recalculated Metrics (Monocular vs. Radar-Adjusted)")
+                gr.Markdown("### Singh et al. (`nesl_eval`) Protocol — Whole Image (`monocular` vs. `radar dense`)")
                 live_metrics_table = gr.Dataframe(interactive=False)
+                gr.Markdown("### Per-Class Breakdown (`monocular` vs. `radar dense`)")
+                class_metrics_table = gr.Dataframe(interactive=False, max_height=320)
                 gr.Markdown("### Loaded CSV Metrics Row")
                 csv_row_table = gr.Dataframe(interactive=False)
 
@@ -650,23 +778,29 @@ def build_ui(app: InspectorApp) -> gr.Blocks:
                         label="Point Cloud Depth Source & Coloring",
                     )
                     pc_stride = gr.Slider(2, 10, value=4, step=1, label="Pixel Subsampling Stride")
-                    show_lidar_gt = gr.Checkbox(value=True, label="Overlay LiDAR GT (black)")
+                    show_lidar_gt = gr.Checkbox(value=True, label="Overlay LiDAR GT (gold)")
                     show_radar_pc = gr.Checkbox(value=True, label="Overlay Radar Points (diamond)")
                 pc_plot = gr.Plot(label="Interactive 3D Point Cloud")
 
         # Event wiring
-        csv_upload.change(app.on_upload_csv, inputs=[csv_upload], outputs=[csv_table, stem_dropdown])
+        csv_upload.change(app.on_upload_csv, inputs=[csv_upload, scene_sort],
+                          outputs=[csv_table, stem_dropdown, scene_filter])
+        # .input fires only on user changes, not when an upload resets the filter
+        for ctrl in (scene_filter, scene_sort):
+            ctrl.input(app.on_view_change, inputs=[scene_filter, scene_sort, stem_dropdown],
+                       outputs=[csv_table, stem_dropdown])
         csv_table.select(app.on_select_row, outputs=[stem_dropdown])
 
         run_btn.click(
             app.run_frame,
             inputs=[
                 stem_dropdown, split_method, erosion_px, radar_sweeps,
-                front_radar_only, max_depth, pc_mode, pc_stride, show_lidar_gt, show_radar_pc
+                front_radar_only, max_depth, intersect_only,
+                pc_mode, pc_stride, show_lidar_gt, show_radar_pc
             ],
             outputs=[
                 status_md, plot_seg, plot_mono, plot_assoc, plot_fused,
-                live_metrics_table, csv_row_table, pc_plot
+                live_metrics_table, class_metrics_table, csv_row_table, pc_plot
             ],
         )
 

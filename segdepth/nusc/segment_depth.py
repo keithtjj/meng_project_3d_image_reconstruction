@@ -101,7 +101,7 @@ def ransac_factor(s, tol=0.08, min_inliers=2, min_share=0.5):
     return float(np.exp(np.median(ls[inl]))), inl, share    
 
 def segment_dense_depth(assoc, metric_depth, metric_valid=None, cfg=None,
-                        exclude_labels=("sky",)):
+                        exclude_labels=()):
     """Steps 1-3: per-segment factors from radar, average factor elsewhere.
 
     Pixels belonging to excluded labels are removed from the dense estimate.

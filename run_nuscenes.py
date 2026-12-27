@@ -90,6 +90,16 @@ split_labels = ["building", "pole", "traffic light", "traffic sign"]   # one lab
 # --------------------------------------------------------------------------- #
 # Arguments
 # --------------------------------------------------------------------------- #
+FIGURE_FUNCTIONS = ("render_association_figure", "render_association_overlay", "render_bev",
+                    "render_depth_vs_range", "render_labeled_depth_image", "render_segment_depth")
+
+
+def disable_figures():
+    """--no-figures: every figure renderer becomes a no-op (they are called as statements)."""
+    for name in FIGURE_FUNCTIONS:
+        globals()[name] = lambda *args, **kwargs: None
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -159,6 +169,9 @@ def parse_args():
     g.add_argument("--alpha", type=float, default=0.6, help="(default: %(default)s)")
     g.add_argument("--cmap", default="turbo", help="(default: %(default)s)")
     g.add_argument("--label-min-pixels", type=int, default=500, help="(default: %(default)s)")
+    g.add_argument("--no-figures", action="store_true",
+                   help="do not render or save any figure (PNG); tables, JSON and --save-arrays "
+                        "output are still written")
 
     args = p.parse_args()
     if args.list_scenes:
@@ -987,6 +1000,11 @@ def process_frame(args, pipeline, scene, tokens, idx, out_dir, totals):
 def main():
     global nusc
     args = parse_args()
+    if args.no_figures:
+        disable_figures()
+        if getattr(args, "assoc_only", False):
+            print("Note: --assoc-only only produces the association overlay image, "
+                  "which --no-figures turns off.")
     nusc = NuScenes(version=args.version, dataroot=args.dataroot, verbose=False)
     if args.list_scenes:
         list_scenes(nusc)
