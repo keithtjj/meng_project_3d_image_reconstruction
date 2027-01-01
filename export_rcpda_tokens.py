@@ -104,7 +104,7 @@ def main():
     nusc = NuScenes(version=args.version, dataroot=args.dataroot, verbose=False)
     pipeline = build_pipeline(args)
 
-    split_labels = ["building, pole, traffic light, traffic sign"]
+    split_labels = ["building", "pole", "traffic light", "traffic sign"]
     channels = ["RADAR_FRONT"] if args.front_radar_only else None
 
     n_saved = 0

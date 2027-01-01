@@ -141,7 +141,7 @@ def main():
     fname_to_sd = build_filename_lookup(nusc, args.camera)
     pipeline = build_pipeline(args)
 
-    split_labels = ["building, pole, traffic light, traffic sign"]
+    split_labels = ["building", "pole", "traffic light", "traffic sign"]
     channels = ["RADAR_FRONT"] if args.front_radar_only else None
 
     # Pre-filter existing outputs so resumes skip immediately without spawning I/O tasks

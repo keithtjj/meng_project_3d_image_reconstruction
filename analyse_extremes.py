@@ -65,7 +65,7 @@ from segdepth.nusc.segment_depth import (SOURCE_OWN, per_point_factors,  # noqa:
 from segdepth.nusc.sensors import CameraModel, load_radar_points  # noqa: E402
 from segdepth.segment_split import split_segments  # noqa: E402
 
-SPLIT_LABELS = ["building, pole, traffic light, traffic sign"]   # as in export_singh_test.py
+SPLIT_LABELS = ["building", "pole", "traffic light", "traffic sign"]   # as in export_singh_test.py
 METRICS = ("mae_mm", "rmse_mm", "imae_inv_km", "irmse_inv_km")
 KEYWORDS = ("night", "rain", "construction", "intersection", "parked", "pedestrian", "truck",
             "bus", "turn", "stop", "wait", "bicycle", "cyclist", "motorcycle", "narrow",
